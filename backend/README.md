@@ -1,7 +1,18 @@
 # Backend
 
-The TypeScript source under `src/` is authoritative. Run `npm run build` to
-compile it to `dist/`, then run `npm start` to execute `dist/index.js`.
+The backend is being migrated to Python in stages while preserving the existing
+API. The Python API gateway in `python/cliro_backend.py` is the frontend's
+default API target. It answers local date/time questions directly from the
+machine clock and forwards other routes to the existing Node.js service on port
+3001 so current project, computer-control, and provider features remain
+available during the migration. The gateway runs on port 3002.
+
+Run the Python gateway with `py -3 python/cliro_backend.py`. Its focused tests
+run with `py -3 -m unittest discover -s python`.
+
+The legacy TypeScript backend remains active on port 3001 during this staged
+migration. Run `npm run build` to compile it to `dist/`, then run `npm start` to
+execute `dist/index.js`.
 
 The older JavaScript files alongside the TypeScript files in `src/` are not
 used by these scripts and should not be edited as a second implementation.

@@ -8,6 +8,10 @@ if not exist "%ROOT%\backend\dist\index.js" (
     echo ERROR: Backend build is missing. Run npm run build in %ROOT%\backend.
     exit /b 1
 )
+if not exist "%ROOT%\backend\python\cliro_backend.py" (
+    echo ERROR: Python API gateway is missing from %ROOT%\backend\python.
+    exit /b 1
+)
 if not exist "%ROOT%\frontend\node_modules\.bin\vite.cmd" (
     echo ERROR: Frontend dependencies are missing in %ROOT%\frontend.
     exit /b 1
@@ -51,6 +55,23 @@ if errorlevel 1 (
 :BACKEND_READY
 echo CLIRO backend is healthy.
 
+echo Checking CLIRO Python API gateway at http://localhost:3002 ...
+call :PROBE_PYTHON_API
+if not errorlevel 1 goto PYTHON_API_READY
+if errorlevel 2 goto PORT_CONFLICT
+
+echo Starting CLIRO Python API gateway...
+start "CLIRO Python API" /min "%ComSpec%" /c "cd /d ""%ROOT%\backend"" && py -3 python\cliro_backend.py"
+call :WAIT_PYTHON_API
+if errorlevel 1 (
+    echo ERROR: Python API gateway did not become healthy at http://localhost:3002/api/python/health.
+    call :REPORT_PORT 3002
+    exit /b 1
+)
+
+:PYTHON_API_READY
+echo CLIRO Python API gateway is healthy.
+
 echo Checking CLIRO frontend at http://localhost:5173 ...
 call :PROBE_FRONTEND
 if not errorlevel 1 goto FRONTEND_READY
@@ -69,7 +90,8 @@ if errorlevel 1 (
 echo CLIRO frontend is healthy.
 echo.
 echo CLIRO READY
-echo Backend: http://localhost:3001
+echo Python API: http://localhost:3002
+echo Legacy backend: http://localhost:3001
 echo Frontend: http://localhost:5173
 echo Ollama: http://localhost:11434
 if /i "%~1"=="--open-browser" start "" "http://localhost:5173"
@@ -81,6 +103,10 @@ exit /b %errorlevel%
 
 :PROBE_BACKEND
 powershell.exe -NoProfile -Command "$ErrorActionPreference='SilentlyContinue'; try {$r=Invoke-RestMethod -Uri 'http://127.0.0.1:3001/api/status' -TimeoutSec 3; if ($r.status -eq 'online') { exit 0 }} catch {}; $c=Get-NetTCPConnection -LocalPort 3001 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) {$p=Get-CimInstance Win32_Process -Filter ('ProcessId = '+$c.OwningProcess); Write-Output ('ERROR: Port 3001 is occupied by PID '+$c.OwningProcess+' ('+$p.Name+'): '+$p.CommandLine); exit 2}; exit 1"
+exit /b %errorlevel%
+
+:PROBE_PYTHON_API
+powershell.exe -NoProfile -Command "$ErrorActionPreference='SilentlyContinue'; try {$r=Invoke-RestMethod -Uri 'http://127.0.0.1:3002/api/python/health' -TimeoutSec 3; if ($r.status -eq 'online' -and $r.runtime -eq 'python') { exit 0 }} catch {}; $c=Get-NetTCPConnection -LocalPort 3002 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) {$p=Get-CimInstance Win32_Process -Filter ('ProcessId = '+$c.OwningProcess); Write-Output ('ERROR: Port 3002 is occupied by PID '+$c.OwningProcess+' ('+$p.Name+'): '+$p.CommandLine); exit 2}; exit 1"
 exit /b %errorlevel%
 
 :PROBE_FRONTEND
@@ -98,6 +124,14 @@ exit /b 1
 :WAIT_BACKEND
 for /l %%i in (1,1,45) do (
     powershell.exe -NoProfile -Command "try {$r=Invoke-RestMethod -Uri 'http://127.0.0.1:3001/api/status' -TimeoutSec 3; if ($r.status -eq 'online') { exit 0 }} catch {}; exit 1"
+    if not errorlevel 1 exit /b 0
+    timeout /t 2 /nobreak >nul
+)
+exit /b 1
+
+:WAIT_PYTHON_API
+for /l %%i in (1,1,45) do (
+    powershell.exe -NoProfile -Command "try {$r=Invoke-RestMethod -Uri 'http://127.0.0.1:3002/api/python/health' -TimeoutSec 3; if ($r.status -eq 'online' -and $r.runtime -eq 'python') { exit 0 }} catch {}; exit 1"
     if not errorlevel 1 exit /b 0
     timeout /t 2 /nobreak >nul
 )
