@@ -95,6 +95,276 @@ export function isProjectTemplate(value: unknown): value is ProjectTemplate {
         value === 'node' || value === 'typescript' || value === 'python' || value === 'html';
 }
 
+function dailyTaskHtmlTemplate(name: string): Record<string, string> {
+    const escapedName = name
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    return {
+        'index.html': `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Plan your day, track progress, and keep daily tasks organized.">
+  <title>${escapedName} | Daily planner</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="script.js" defer></script>
+</head>
+<body>
+  <header class="site-header"><a class="brand" href="#">daybook<span>.</span></a><p id="today-label"></p><span class="saved-label">Saved on this device</span></header>
+  <main>
+    <section class="intro"><p class="eyebrow">YOUR PERSONAL DAILY PLANNER</p><h1>A little progress<br><span>every day.</span></h1><p>Add your tasks, choose a due date, and enjoy checking things off.</p></section>
+    <section class="stats" aria-label="Task summary">
+      <article><span>Total tasks</span><strong id="total-count">0</strong></article>
+      <article><span>Still to do</span><strong id="pending-count">0</strong></article>
+      <article><span>Completed</span><strong id="completed-count">0</strong></article>
+    </section>
+    <section class="panel">
+      <h2>Add a task</h2>
+      <form id="task-form">
+        <label>Task<input id="task-title" name="title" maxlength="100" placeholder="e.g. Plan the week" required></label>
+        <label>Due date<input id="task-date" name="dueDate" type="date" required></label>
+        <label>Priority<select id="task-priority" name="priority"><option value="normal">Normal</option><option value="high">High</option><option value="low">Low</option></select></label>
+        <button type="submit">Add task</button>
+      </form>
+    </section>
+    <section class="panel">
+      <div class="list-heading"><h2>Your tasks</h2><button id="clear-completed" type="button" disabled>Clear completed</button></div>
+      <nav class="filters" aria-label="Filter tasks">
+        <button class="active" type="button" data-filter="all" aria-pressed="true">All</button>
+        <button type="button" data-filter="today" aria-pressed="false">Today</button>
+        <button type="button" data-filter="pending" aria-pressed="false">Pending</button>
+        <button type="button" data-filter="completed" aria-pressed="false">Completed</button>
+      </nav>
+      <ul id="task-list" aria-live="polite"></ul>
+      <p class="empty-state" id="empty-state">Your day is a blank page. Add a task above to get started.</p>
+    </section>
+    <p class="storage-status" id="storage-status" role="status" aria-live="polite"></p>
+  </main>
+  <footer>Tasks stay in this browser on this device only.</footer>
+</body>
+</html>
+`,
+        'style.css': `:root { font-family: Inter, system-ui, sans-serif; color: #24302c; background: #f4f6f1; --green: #376c57; --muted: #77827c; --line: #e3e9e2; }
+* { box-sizing: border-box; }
+body { min-width: 320px; margin: 0; }
+button, input, select { font: inherit; }
+button { cursor: pointer; }
+.site-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px max(5vw, 22px); border-bottom: 1px solid var(--line); background: white; }
+.brand { color: #28523f; font-size: 1.15rem; font-weight: 800; text-decoration: none; }
+.brand span, .intro h1 span { color: var(--green); }
+.site-header p { color: var(--muted); font-size: .8rem; }
+.saved-label { color: var(--green); font-size: .72rem; }
+main { width: min(850px, calc(100% - 36px)); margin: 0 auto; }
+.intro { padding: 42px 0 20px; }
+.eyebrow { color: var(--green); font-size: .66rem; font-weight: 800; letter-spacing: .14em; }
+h1, h2 { font-family: Georgia, serif; }
+h1 { margin: 0 0 12px; font-size: clamp(2.7rem, 7vw, 4rem); line-height: 1; }
+h1 span { font-style: italic; font-weight: 400; }
+.intro > p:last-child { color: var(--muted); line-height: 1.6; }
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 12px 0 18px; }
+.stats article, .panel { padding: 17px; border: 1px solid var(--line); border-radius: 12px; background: white; }
+.stats article { display: grid; gap: 7px; }
+.stats article span { color: var(--muted); font-size: .74rem; }
+.stats strong { font-size: 1.25rem; }
+.panel { margin-bottom: 16px; }
+.panel h2, .list-heading h2 { margin: 0 0 15px; font-size: 1.5rem; }
+#task-form { display: grid; grid-template-columns: minmax(160px, 1fr) 155px 120px auto; align-items: end; gap: 10px; }
+#task-form label { display: grid; gap: 7px; color: var(--muted); font-size: .7rem; font-weight: 700; }
+#task-form input, #task-form select { width: 100%; min-width: 0; height: 40px; padding: 0 9px; border: 1px solid var(--line); border-radius: 7px; background: white; }
+#task-form button { height: 40px; padding: 0 14px; border: 0; border-radius: 7px; background: var(--green); color: white; font-weight: 700; }
+.list-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.list-heading button, .filters button { padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; background: white; color: var(--muted); font-size: .72rem; }
+.list-heading button:disabled { cursor: not-allowed; opacity: .5; }
+.filters { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 13px; }
+.filters button.active, .filters button:hover { border-color: var(--green); background: #e8f0e9; color: #28523f; }
+#task-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.task { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto 30px; align-items: center; gap: 10px; padding: 11px; border: 1px solid var(--line); border-radius: 9px; }
+.task input { accent-color: var(--green); }
+.task-title { overflow-wrap: anywhere; font-size: .83rem; font-weight: 700; }
+.task.completed .task-title { color: #929a95; text-decoration: line-through; }
+.task-meta { color: var(--muted); font-size: .68rem; text-transform: capitalize; }
+.task button { border: 0; background: transparent; color: var(--muted); font-size: 1.1rem; }
+.task button:hover { color: #a64e3f; }
+.empty-state { padding: 20px; color: var(--muted); text-align: center; font-size: .8rem; }
+.empty-state[hidden] { display: none; }
+.storage-status { min-height: 1.3em; color: var(--muted); font-size: .7rem; text-align: center; }
+footer { padding: 18px; border-top: 1px solid var(--line); background: white; color: var(--muted); font-size: .7rem; text-align: center; }
+@media (max-width: 700px) { #task-form { grid-template-columns: 1fr 1fr; } #task-form label:first-child { grid-column: 1 / -1; } }
+@media (max-width: 480px) { .site-header { flex-wrap: wrap; } .site-header p { order: 3; width: 100%; margin-bottom: 0; } main { width: calc(100% - 24px); } .stats { gap: 7px; } .stats article { padding: 11px; } #task-form { grid-template-columns: 1fr; } #task-form label:first-child { grid-column: auto; } .task { grid-template-columns: 20px minmax(0, 1fr) 28px; } .task-meta { grid-column: 2; } .task button { grid-column: 3; grid-row: 1 / span 2; } }
+`,
+        'script.js': `const storageKey = 'cliro-daily-task-manager-v1';
+const taskForm = document.querySelector('#task-form');
+const taskTitleInput = document.querySelector('#task-title');
+const taskDateInput = document.querySelector('#task-date');
+const taskPriorityInput = document.querySelector('#task-priority');
+const taskList = document.querySelector('#task-list');
+const emptyState = document.querySelector('#empty-state');
+const storageStatus = document.querySelector('#storage-status');
+const clearCompletedButton = document.querySelector('#clear-completed');
+let tasks = [];
+let activeFilter = 'all';
+let storageWarning = '';
+
+function todayString() {
+  const date = new Date();
+  return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
+}
+
+function isTask(value) {
+  return value && typeof value.id === 'string' && typeof value.title === 'string' &&
+    typeof value.dueDate === 'string' && typeof value.completed === 'boolean' &&
+    ['low', 'normal', 'high'].includes(value.priority);
+}
+
+try {
+  const stored = localStorage.getItem(storageKey);
+  if (stored) {
+    const parsed = JSON.parse(stored);
+    if (!Array.isArray(parsed)) throw new Error('Stored tasks are not a list.');
+    tasks = parsed.filter(isTask);
+  }
+} catch {
+  storageWarning = 'Saved tasks could not be read. New tasks may only remain for this visit.';
+}
+
+function saveTasks() {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(tasks));
+    storageWarning = '';
+  } catch {
+    storageWarning = 'Browser storage is unavailable. Tasks will remain only for this visit.';
+  }
+  storageStatus.textContent = storageWarning || 'Your tasks are saved privately in this browser.';
+}
+
+function formatDueDate(value) {
+  if (value === todayString()) return 'Today';
+  const parts = value.split('-').map(Number);
+  return new Date(parts[0], parts[1] - 1, parts[2]).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
+function toggleTask(id) {
+  tasks = tasks.map(task => task.id === id ? { ...task, completed: !task.completed } : task);
+  saveTasks();
+  renderTasks();
+}
+
+function renderTasks() {
+  const completed = tasks.filter(task => task.completed).length;
+  document.querySelector('#total-count').textContent = String(tasks.length);
+  document.querySelector('#pending-count').textContent = String(tasks.length - completed);
+  document.querySelector('#completed-count').textContent = String(completed);
+  document.querySelector('#today-label').textContent = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+  clearCompletedButton.disabled = completed === 0;
+  taskList.replaceChildren();
+  const visible = tasks.filter(task => activeFilter === 'today' ? task.dueDate === todayString()
+    : activeFilter === 'pending' ? !task.completed
+      : activeFilter === 'completed' ? task.completed : true)
+    .sort((first, second) => Number(first.completed) - Number(second.completed) || first.dueDate.localeCompare(second.dueDate));
+  for (const task of visible) {
+    const row = document.createElement('li');
+    row.className = task.completed ? 'task completed' : 'task';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = task.completed;
+    checkbox.setAttribute('aria-label', 'Mark ' + task.title + ' as ' + (task.completed ? 'pending' : 'completed'));
+    checkbox.addEventListener('change', () => toggleTask(task.id));
+    const title = document.createElement('span');
+    title.className = 'task-title';
+    title.textContent = task.title;
+    const meta = document.createElement('span');
+    meta.className = 'task-meta';
+    meta.textContent = formatDueDate(task.dueDate) + ' · ' + task.priority + ' priority';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = '×';
+    remove.setAttribute('aria-label', 'Delete ' + task.title);
+    remove.addEventListener('click', () => {
+      tasks = tasks.filter(item => item.id !== task.id);
+      saveTasks();
+      renderTasks();
+    });
+    row.append(checkbox, title, meta, remove);
+    taskList.append(row);
+  }
+  emptyState.hidden = visible.length > 0;
+  storageStatus.textContent = storageWarning || 'Your tasks are saved privately in this browser.';
+}
+
+taskForm.addEventListener('submit', event => {
+  event.preventDefault();
+  const title = taskTitleInput.value.trim();
+  if (!title) {
+    taskTitleInput.focus();
+    return;
+  }
+  tasks.push({
+    id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8),
+    title,
+    dueDate: taskDateInput.value || todayString(),
+    priority: taskPriorityInput.value,
+    completed: false
+  });
+  saveTasks();
+  taskForm.reset();
+  taskDateInput.value = todayString();
+  activeFilter = 'all';
+  document.querySelectorAll('.filters button').forEach(button => {
+    const selected = button.dataset.filter === activeFilter;
+    button.classList.toggle('active', selected);
+    button.setAttribute('aria-pressed', String(selected));
+  });
+  renderTasks();
+  taskTitleInput.focus();
+});
+
+document.querySelectorAll('.filters button').forEach(button => {
+  button.addEventListener('click', () => {
+    activeFilter = button.dataset.filter || 'all';
+    document.querySelectorAll('.filters button').forEach(filter => {
+      const selected = filter === button;
+      filter.classList.toggle('active', selected);
+      filter.setAttribute('aria-pressed', String(selected));
+    });
+    renderTasks();
+  });
+});
+
+clearCompletedButton.addEventListener('click', () => {
+  tasks = tasks.filter(task => !task.completed);
+  saveTasks();
+  renderTasks();
+});
+
+taskDateInput.value = todayString();
+renderTasks();
+`,
+        'README.md': `# ${name}
+
+A responsive daily task manager built with plain HTML, CSS, and JavaScript.
+
+## Run it
+
+Open \`index.html\` in a modern browser. No installation, backend, or external service is required.
+
+## Features
+
+- Add tasks with due dates and priority levels.
+- Mark tasks complete, delete tasks, or clear completed tasks.
+- Filter by all tasks, today, pending, or completed.
+- View total, pending, and completed task counts.
+- Save tasks in browser local storage so they remain after refresh.
+- Responsive layout for desktop, tablet, and mobile.
+
+Tasks remain on this device; no task data is sent to a server.
+`
+    };
+}
+
 const projectTemplates: Record<Exclude<ProjectTemplate, 'blank'>, Record<string, string>> = {
     basic: {
         'README.md': '# Project\n\nA new CLIRO project.\n',
@@ -551,7 +821,11 @@ export class ProjectWorkspace {
         const createdFiles: string[] = [];
         let expectedFileCount = 0;
         try {
-            const files: Record<string, string> = template === 'blank' ? {} : { ...projectTemplates[template] };
+            const isDailyTaskHtml = template === 'html' &&
+                /\b(?:daily\s+tasks?|task\s*manager|task\s+(?:tracker|list)|todo|to-do)\b/i.test(name);
+            const files: Record<string, string> = template === 'blank'
+                ? {}
+                : isDailyTaskHtml ? dailyTaskHtmlTemplate(name) : { ...projectTemplates[template] };
             for (const [relativePath, content] of Object.entries(generatedFiles)) {
                 if (
                     relativePath.length === 0 ||

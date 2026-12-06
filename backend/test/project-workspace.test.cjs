@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const vm = require('node:vm');
 const { CLIRO_PROJECTS_ROOT, ProjectWorkspace, ProjectWorkspaceError } = require('../dist/projects/ProjectWorkspace');
 const { vscodeWorkspaceArguments } = require('../dist/tools/ToolRegistry');
 
@@ -203,6 +204,26 @@ test('creates verified deterministic Node, TypeScript, Python, and HTML starters
         fs.readFileSync(path.join(temporaryRoot, 'TestTS', 'package.json'), 'utf8'),
         /"typescript": "\^5\.0\.0"/
     );
+});
+
+test('creates a functional Daily Task HTML starter instead of placeholder files', async t => {
+    const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cliro-daily-task-project-'));
+    t.after(() => fs.rmSync(temporaryRoot, { recursive: true, force: true }));
+    const projectPath = path.join(temporaryRoot, 'Daily Task');
+    const workspace = new ProjectWorkspace(path.join(temporaryRoot, 'registry.json'), temporaryRoot);
+
+    const snapshot = await workspace.createProject('Daily Task', projectPath, 'html');
+    const html = fs.readFileSync(path.join(projectPath, 'index.html'), 'utf8');
+    const script = fs.readFileSync(path.join(projectPath, 'script.js'), 'utf8');
+
+    assert.match(html, /id="task-form"/);
+    assert.match(script, /localStorage/);
+    assert.match(script, /function renderTasks/);
+    assert.match(script, /function toggleTask/);
+    assert.doesNotThrow(() => new vm.Script(script));
+    assert.ok(snapshot.languages.includes('JavaScript'));
+    assert.ok(snapshot.languages.includes('CSS'));
+    assert.ok(snapshot.entryPoints.includes('index.html'));
 });
 
 test('validates a pending project under the trusted root without creating its project directory', async t => {

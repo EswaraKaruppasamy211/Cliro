@@ -37,7 +37,7 @@ test('plans idea-based project requests into a structured blueprint without crea
     const app = planned.blueprint.files.find(file => file.path === 'src/App.tsx');
     assert.ok(app);
     assert.match(app.content, /function addTask/);
-    assert.match(app.content, /completed: !item\.completed/);
+    assert.match(app.content, /completed: !task\.completed/);
     assert.ok(planned.blueprint.testPlan.length > 0);
     assert.match(planned.blueprint.commands.join(' '), /requires separate approval/i);
     assert.equal(planProjectIdea('Explain how React works.'), null);
@@ -48,6 +48,19 @@ test('plans idea-based project requests into a structured blueprint without crea
     assert.equal(resume.name, 'AIResumeAnalyzer');
     assert.equal(resume.template, 'react');
     assert.equal(planProjectIdea('Create a database.'), null);
+});
+
+test('plans a Daily Task manager with persistent task management features', () => {
+    const planned = planProjectIdea('Create a daily task manager');
+    assert.ok(planned);
+    assert.equal(planned.template, 'react');
+    assert.ok(planned.blueprint.features.includes('Add tasks'));
+    const app = planned.blueprint.files.find(file => file.path === 'src/App.tsx');
+    assert.ok(app);
+    assert.match(app.content, /localStorage/);
+    assert.match(app.content, /dueDate/);
+    assert.match(app.content, /toggleTask/);
+    assert.match(app.content, /clearCompleted/);
 });
 
 test('approval requests are unique, bound to the original action, single-use, cancellable, and expiring', () => {
