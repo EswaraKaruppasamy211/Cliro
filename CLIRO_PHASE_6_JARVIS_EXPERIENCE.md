@@ -59,7 +59,8 @@ Unsupported values return HTTP 400. Existing AI provider routing, local-first de
 - `python -m unittest discover -s . -p 'test_*.py'` — 182 tests passed.
 - `python -m py_compile cliro_backend.py` — passed.
 - Browser preview — desktop Settings navigation and Settings rendering verified; 390 × 844 mobile viewport had no horizontal overflow.
-- Live Ollama was unavailable in the observed browser status, so live generation was not verified. OpenAI is not configured in this environment; no live OpenAI claim is made.
+- Live Ollama verification — `GET /api/tags` succeeded; a bounded `qwen3:1.7b` response completed both directly against Ollama and through CLIRO `/api/ai/chat`, which reported provider `OLLAMA`.
+- OpenAI is not configured in this environment; no live OpenAI claim is made.
 - Physical microphone, Tamil voice quality, browser permission prompts, and tablet/mobile devices require manual verification.
 
 ## Instructions and limitations
