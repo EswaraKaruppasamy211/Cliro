@@ -1,0 +1,11 @@
+[project]
+name = "cliro-backend"
+version = "1.0.0"
+description = "Python backend for CLIRO"
+requires-python = ">=3.11"
+dependencies = [
+    "psutil>=7.0",
+]
+
+[tool.unittest]
+discover = ["python"]
