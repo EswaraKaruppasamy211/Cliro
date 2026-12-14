@@ -1,4 +1,5 @@
 import { lazy, Suspense, useState, useEffect, useRef, useCallback } from 'react';
+import type { FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import ActiveModelPanel from './ActiveModelPanel';
 import ActivityFeed from './ActivityFeed';
@@ -9,10 +10,12 @@ import CommandNavigation from './CommandNavigation';
 import CommandTopNavigation from './CommandTopNavigation';
 import HolographicGlobe from './HolographicGlobe';
 import KnowledgeHub from './KnowledgeHub';
+import PersonalManager from './PersonalManager';
+import SmartPC from './SmartPC';
 import QuickActions from './QuickActions';
 import SystemNexus from './SystemNexus';
 import type { TelemetrySample } from './SystemNexus';
-import type { HeadRotation } from './VisionVoiceControls';
+import type { HeadRotation, VoiceControls } from './VisionVoiceControls';
 import type { GestureAction } from './vision/GestureRecognizer';
 import type { ActiveView } from './types';
 import {
@@ -23,6 +26,11 @@ import {
   selectSpeechVoice
 } from './speech';
 import type { SpeechPlaybackState, SpeechPreferences } from './speech';
+import {
+  loadExperiencePreferences,
+  saveExperiencePreferences
+} from './experiencePreferences';
+import type { ExperiencePreferences, InteractionLanguage } from './experiencePreferences';
 import {
   configureChromeTabActions,
   getChromeBridgeStatus,
@@ -72,6 +80,40 @@ interface ProviderStatusResponse {
   openaiConfigured?: boolean;
   imageGenerationConfigured?: boolean;
   imageGenerationProvider?: string;
+}
+interface HybridAIStatus {
+  preferredProvider: 'OLLAMA' | 'OPENAI';
+  automaticRouting: boolean;
+  cloudFallback: boolean;
+  projectCloudSharing: boolean;
+  selectedOllamaModel: string;
+  selectedOpenAIModel: string;
+  warning?: string;
+  selectionWarning?: string;
+  ollama: { connected: boolean; configuredModel: string; selectedModel: string; models: string[]; error: string };
+  openai: { configured: boolean; connected: boolean; configuredModel: string; selectedModel: string; models: string[]; error: string };
+}
+interface AIUsage {
+  requestCount: number;
+  errorCount: number;
+  averageResponseTimeMs: number | null;
+  providerRequests: { OLLAMA: number; OPENAI: number };
+  providerErrors: { OLLAMA: number; OPENAI: number };
+  usageScope: string;
+}
+interface PersonalMemoryStatus {
+  enabled: boolean;
+  cloudSharing: boolean;
+  count: number;
+  warning?: string;
+}
+interface PersonalMemoryRecord {
+  id: string;
+  category: 'user_preference' | 'project_context' | 'general_context';
+  title: string;
+  content: string;
+  createdAt: string;
+  updatedAt: string;
 }
 interface CodeAnalysisFinding { file?: string; line?: number; severity: 'error' | 'warning' | 'info'; type: string; message: string; }
 interface CodeAnalysisResult {
@@ -189,6 +231,7 @@ interface VisionUiStatus {
   cameraState: string;
   handTrackingState: string;
   voiceEnabled: boolean;
+  voiceError: string;
 }
 
 const SPEECH_PREFERENCES_KEY = 'cliro.speech.preferences.v2';
@@ -558,8 +601,22 @@ function App() {
   const [selectedModel, setSelectedModel] = useState<string>('');
   const [configuredModel, setConfiguredModel] = useState<string>('');
   const [selectedProvider, setSelectedProvider] = useState<'OLLAMA' | 'OPENAI'>('OLLAMA');
+  const [hybridAIStatus, setHybridAIStatus] = useState<HybridAIStatus | null>(null);
+  const [aiUsage, setAiUsage] = useState<AIUsage | null>(null);
+  const [hybridNotice, setHybridNotice] = useState('');
   const [activeProvider, setActiveProvider] = useState('—');
   const [openaiConfigured, setOpenaiConfigured] = useState(false);
+  const [memoryStatus, setMemoryStatus] = useState<PersonalMemoryStatus>({
+    enabled: false,
+    cloudSharing: false,
+    count: 0
+  });
+  const [memoryRecords, setMemoryRecords] = useState<PersonalMemoryRecord[]>([]);
+  const [memoryNotice, setMemoryNotice] = useState('');
+  const [memoryTitle, setMemoryTitle] = useState('');
+  const [memoryContent, setMemoryContent] = useState('');
+  const [memoryCategory, setMemoryCategory] = useState<PersonalMemoryRecord['category']>('general_context');
+  const [editingMemoryId, setEditingMemoryId] = useState('');
   const [imageGenerationConfigured, setImageGenerationConfigured] = useState(false);
   const [imageGenerationProvider, setImageGenerationProvider] = useState('Unavailable');
   const [activityEvents, setActivityEvents] = useState<ActivityEvent[]>([]);
@@ -590,6 +647,11 @@ function App() {
   const [activeView, setActiveView] = useState<ActiveView>('command-center');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [experiencePreferences, setExperiencePreferences] = useState<ExperiencePreferences>(loadExperiencePreferences);
+  const [experiencePreferencesNotice, setExperiencePreferencesNotice] = useState('');
+  const [systemReducedMotion, setSystemReducedMotion] = useState(() =>
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
   const [projects, setProjects] = useState<UserProject[]>([]);
   const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState('');
@@ -613,10 +675,12 @@ function App() {
   const [visionUiStatus, setVisionUiStatus] = useState<VisionUiStatus>({
     cameraState: 'OFF',
     handTrackingState: 'OFF',
-    voiceEnabled: false
+    voiceEnabled: false,
+    voiceError: ''
   });
   const [avatarHeadRotation, setAvatarHeadRotation] = useState<HeadRotation | null>(null);
   const [speechPreferences, setSpeechPreferences] = useState<SpeechPreferences>(loadSpeechPreferences);
+  const voiceControlsRef = useRef<VoiceControls | null>(null);
   const [speechVoices, setSpeechVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [chromeBridgeStatus, setChromeBridgeStatus] = useState<ChromeBridgeStatus>({
     connected: false,
@@ -639,6 +703,22 @@ function App() {
   const [shouldAutoScroll, setShouldAutoScroll] = useState(true);
   const onVisionStatusChange = useCallback((status: VisionUiStatus) => {
     setVisionUiStatus(status);
+  }, []);
+  const onVoiceControlsReady = useCallback((controls: VoiceControls | null) => {
+    voiceControlsRef.current = controls;
+  }, []);
+  const updateExperiencePreferences = (updates: Partial<ExperiencePreferences>) => {
+    const updatedPreferences = { ...experiencePreferences, ...updates };
+    setExperiencePreferences(updatedPreferences);
+    try {
+      saveExperiencePreferences(updatedPreferences);
+      setExperiencePreferencesNotice('');
+    } catch (error) {
+      setExperiencePreferencesNotice(`Experience settings could not be saved: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  const onAgentModeChange = useCallback((mode: 'idle' | 'listening' | 'vision') => {
+    setAgentState(current => current === 'executing' ? current : mode);
   }, []);
   const copyResponse = async (id: string, content: string) => {
     try {
@@ -684,6 +764,13 @@ function App() {
   }, [speechPreferences]);
 
   useEffect(() => {
+    const preference = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const updateSystemMotion = () => setSystemReducedMotion(preference.matches);
+    preference.addEventListener('change', updateSystemMotion);
+    return () => preference.removeEventListener('change', updateSystemMotion);
+  }, []);
+
+  useEffect(() => {
     if (!speechAvailable) return;
     const synthesis = window.speechSynthesis;
     const refreshVoices = () => {
@@ -708,8 +795,12 @@ function App() {
   }, [speechAvailable]);
 
   useEffect(() => {
-    speechVoiceRef.current = selectSpeechVoice(speechVoices, speechPreferences.voiceURI);
-  }, [speechVoices, speechPreferences.voiceURI]);
+    speechVoiceRef.current = selectSpeechVoice(
+      speechVoices,
+      speechPreferences.voiceURI,
+      experiencePreferences.preferredLanguage
+    );
+  }, [speechVoices, speechPreferences.voiceURI, experiencePreferences.preferredLanguage]);
 
   useEffect(() => {
     if (speechPlaybackState !== 'SPEAKING') {
@@ -928,18 +1019,189 @@ function App() {
       setOpenaiConfigured(result.openaiConfigured === true);
       setImageGenerationConfigured(result.imageGenerationConfigured === true);
       setImageGenerationProvider(result.imageGenerationProvider || 'Unavailable');
-      setSelectedProvider(result.preferredProvider === 'OPENAI' ? 'OPENAI' : 'OLLAMA');
     } catch {
-      setOpenaiConfigured(false);
       setImageGenerationConfigured(false);
       setImageGenerationProvider('Unavailable');
-      setSelectedProvider('OLLAMA');
     }
   }
 
+  const fetchHybridIntelligence = async () => {
+    try {
+      const status = await requestJson<HybridAIStatus>(apiUrl('/api/ai/intelligence'), {
+        signal: AbortSignal.timeout(20000)
+      });
+      setHybridAIStatus(status);
+      setSelectedProvider(status.preferredProvider);
+      setOpenaiConfigured(status.openai.configured);
+      if (status.ollama.models.includes(status.ollama.selectedModel)) {
+        setSelectedModel(status.ollama.selectedModel);
+      }
+      try {
+        const usage = await requestJson<AIUsage>(apiUrl('/api/ai/usage'), {
+          signal: AbortSignal.timeout(7000)
+        });
+        setAiUsage(usage);
+      } catch {
+        setAiUsage(null);
+      }
+      if (status.warning) setHybridNotice(status.warning);
+      else if (status.selectionWarning) setHybridNotice(status.selectionWarning);
+    } catch (error) {
+      setHybridNotice(error instanceof Error ? error.message : 'Advanced AI status could not be loaded.');
+    }
+  };
+
   useEffect(() => {
     void fetchProviders();
+    void fetchHybridIntelligence();
   }, []);
+
+  const fetchAIUsage = async () => {
+    try {
+      const usage = await requestJson<AIUsage>(apiUrl('/api/ai/usage'), {
+        signal: AbortSignal.timeout(7000)
+      });
+      setAiUsage(usage);
+    } catch {
+      setAiUsage(null);
+    }
+  };
+
+  const updateHybridSetting = async (
+    key: 'preferredProvider' | 'automaticRouting' | 'cloudFallback' | 'projectCloudSharing' | 'selectedOllamaModel' | 'selectedOpenAIModel',
+    value: string | boolean
+  ) => {
+    try {
+      const status = await requestJson<HybridAIStatus>(apiUrl('/api/ai/intelligence'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ [key]: value })
+      });
+      setHybridAIStatus(status);
+      setSelectedProvider(status.preferredProvider);
+      if (key === 'selectedOllamaModel' && typeof value === 'string') setSelectedModel(value);
+      if (status.warning) setHybridNotice(status.warning);
+      else if (status.selectionWarning) setHybridNotice(status.selectionWarning);
+      else setHybridNotice('Advanced AI setting saved.');
+    } catch (error) {
+      if (key === 'preferredProvider') setSelectedProvider(hybridAIStatus?.preferredProvider ?? 'OLLAMA');
+      setHybridNotice(error instanceof Error ? error.message : 'Advanced AI setting could not be saved.');
+    }
+  };
+
+  const fetchPersonalMemory = async () => {
+    try {
+      const status = await requestJson<PersonalMemoryStatus>(apiUrl('/api/memory/status'));
+      const listed = await requestJson<{ memories: PersonalMemoryRecord[] }>(apiUrl('/api/memory'));
+      setMemoryStatus(status);
+      setMemoryRecords(listed.memories);
+      if (status.warning) setMemoryNotice(status.warning);
+    } catch (error) {
+      setMemoryNotice(error instanceof Error ? error.message : 'Personal memory status could not be loaded.');
+    }
+  };
+
+  useEffect(() => {
+    void fetchPersonalMemory();
+  }, []);
+
+  const setPersonalMemoryEnabled = async (enabled: boolean) => {
+    try {
+      const status = await requestJson<PersonalMemoryStatus>(apiUrl('/api/memory/status'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled })
+      });
+      setMemoryStatus(status);
+      setMemoryNotice(enabled ? 'Personal memory enabled. Saving is still user-approved.' : 'Personal memory disabled. It will not be retrieved or updated.');
+      await fetchPersonalMemory();
+    } catch (error) {
+      setMemoryNotice(error instanceof Error ? error.message : 'Personal memory setting could not be changed.');
+    }
+  };
+
+  const setPersonalMemoryCloudSharing = async (cloudSharing: boolean) => {
+    try {
+      const status = await requestJson<PersonalMemoryStatus>(apiUrl('/api/memory/status'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cloudSharing })
+      });
+      setMemoryStatus(status);
+      setMemoryNotice(cloudSharing ? 'Cloud sharing enabled for retrieved personal memory.' : 'Cloud sharing disabled. Memory remains local.');
+    } catch (error) {
+      setMemoryNotice(error instanceof Error ? error.message : 'Cloud-sharing setting could not be changed.');
+    }
+  };
+
+  const savePersonalMemory = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!memoryTitle.trim() || !memoryContent.trim()) {
+      setMemoryNotice('Enter both a title and memory content.');
+      return;
+    }
+    try {
+      const payload = {
+        approved: true,
+        category: memoryCategory,
+        title: memoryTitle,
+        content: memoryContent
+      };
+      const result = editingMemoryId
+        ? await requestJson<{ memory: PersonalMemoryRecord }>(apiUrl(`/api/memory/${encodeURIComponent(editingMemoryId)}`), {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          })
+        : await requestJson<{ memory: PersonalMemoryRecord }>(apiUrl('/api/memory'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+      setMemoryNotice(editingMemoryId ? 'Personal memory updated.' : `Saved memory: ${result.memory.title}`);
+      setMemoryTitle('');
+      setMemoryContent('');
+      setMemoryCategory('general_context');
+      setEditingMemoryId('');
+      await fetchPersonalMemory();
+    } catch (error) {
+      setMemoryNotice(error instanceof Error ? error.message : 'Personal memory could not be saved.');
+    }
+  };
+
+  const editPersonalMemory = (memory: PersonalMemoryRecord) => {
+    setEditingMemoryId(memory.id);
+    setMemoryCategory(memory.category);
+    setMemoryTitle(memory.title);
+    setMemoryContent(memory.content);
+  };
+
+  const deletePersonalMemory = async (memoryId: string) => {
+    try {
+      await requestJson<{ deleted: boolean }>(apiUrl(`/api/memory/${encodeURIComponent(memoryId)}`), {
+        method: 'DELETE'
+      });
+      setMemoryNotice('Personal memory deleted.');
+      await fetchPersonalMemory();
+    } catch (error) {
+      setMemoryNotice(error instanceof Error ? error.message : 'Personal memory could not be deleted.');
+    }
+  };
+
+  const clearPersonalMemory = async () => {
+    if (!window.confirm('Clear all saved personal memories? This cannot be undone.')) return;
+    try {
+      await requestJson<{ cleared: boolean }>(apiUrl('/api/memory'), {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmed: true })
+      });
+      setMemoryNotice('All saved personal memories cleared.');
+      await fetchPersonalMemory();
+    } catch (error) {
+      setMemoryNotice(error instanceof Error ? error.message : 'Personal memories could not be cleared.');
+    }
+  };
 
   const handleSend = async (
     customMessage?: string,
@@ -969,7 +1231,7 @@ function App() {
           setInput('');
           setMessages(prev => [...prev, historyMessage({ role: 'user', content: rawSubmittedText })]);
         }
-        const greetingReply = `I'm here and listening, ${displayName}. How can I assist you?`;
+        const greetingReply = `I'm here, ${displayName}. How can I assist you?`;
         appendAssistantMessage({ content: greetingReply, kind: 'system' }, source === 'voice' ? 'voice' : 'chat');
         setAgentState(visionUiStatus.voiceEnabled ? 'listening' : 'idle');
         return true;
@@ -1013,6 +1275,34 @@ function App() {
     if (isCancellationRequest(submittedText) && (activeExecutionId || activeRunExecutionId)) {
       stopSpeech();
       void stopProjectExecution(activeRunExecutionId || activeExecutionId);
+      return true;
+    }
+
+    const voiceModeRequest = submittedText
+      .replace(/^(?:hey\s+)?cliro\b[,:]?\s*/i, '')
+      .trim()
+      .toLocaleLowerCase();
+    if (/^(?:please\s+)?(?:start|enable|begin)\s+(?:the\s+)?voice(?:\s+(?:mode|listening))?$|^(?:please\s+)?start\s+listening$/.test(voiceModeRequest)) {
+      if (visionUiStatus.voiceEnabled) {
+        appendAssistantMessage({ content: 'Voice mode is already active. Click Disable Voice to stop listening.', kind: 'system' }, source);
+      } else if (voiceControlsRef.current) {
+        voiceControlsRef.current.startListening();
+        appendAssistantMessage({
+          content: 'Voice activation was requested. Allow the browser microphone prompt if shown, then check the listening indicator before speaking.',
+          kind: 'system'
+        }, source);
+      } else {
+        appendAssistantMessage({
+          content: 'Voice controls are still loading. Use the visible Enable Voice control to start listening.',
+          kind: 'error'
+        }, source);
+      }
+      return true;
+    }
+    if (/^(?:please\s+)?(?:stop|disable|turn off)\s+(?:the\s+)?voice(?:\s+(?:mode|listening))?$|^(?:please\s+)?stop\s+listening$/.test(voiceModeRequest)) {
+      voiceControlsRef.current?.stopListening();
+      stopSpeech();
+      appendAssistantMessage({ content: 'Voice listening has been stopped. The microphone is off.', kind: 'system' }, 'chat');
       return true;
     }
 
@@ -1075,7 +1365,9 @@ function App() {
           gesture,
           approvalGranted,
           approvalRequestId,
-          selectedProjectId: selectedProjectIdRef.current
+          selectedProjectId: selectedProjectIdRef.current,
+          communicationStyle: experiencePreferences.assistantStyle,
+          responseLanguage: experiencePreferences.preferredLanguage
         })
       });
 
@@ -1739,6 +2031,7 @@ function App() {
         lastRepeatableResponseRef.current = { content: currentResponse, id: streamingSpeechId };
         speakResponse(currentResponse, source, streamingSpeechId);
       }
+      void fetchAIUsage();
       if (!streamFailed && !actionEventReceived && !structuredResultReceived) setAgentState('idle');
       return actionEventReceived || !streamFailed;
     } catch (e: any) {
@@ -2552,6 +2845,8 @@ function App() {
     projects: 'Projects',
     'code-analysis': 'Code Analysis',
     knowledge: 'Knowledge Hub',
+    'personal-manager': 'Personal Manager',
+    'smart-pc': 'Smart PC',
     settings: 'Settings'
   };
   const isAgentView = activeView === 'agent' || activeView === 'command-center';
@@ -2559,11 +2854,17 @@ function App() {
     ? 'speaking'
     : agentState === 'error'
       ? 'error'
-      : agentState === 'listening' || visionUiStatus.voiceEnabled
-        ? 'listening'
-        : agentState === 'thinking' || agentState === 'executing'
-          ? 'thinking'
-          : 'idle';
+      : visionUiStatus.voiceError
+        ? 'error'
+      : agentState === 'success'
+        ? 'success'
+        : agentState === 'executing'
+          ? 'executing'
+          : agentState === 'thinking'
+            ? 'thinking'
+            : agentState === 'listening' || visionUiStatus.voiceEnabled
+              ? 'listening'
+              : 'idle';
 
   const handleRegenerate = (messageIndex: number) => {
     for (let idx = messageIndex - 1; idx >= 0; idx -= 1) {
@@ -2575,7 +2876,7 @@ function App() {
   };
 
   const handleToggleVoiceControl = () => {
-    document.querySelectorAll<HTMLButtonElement>('.vision-control-button')[1]?.click();
+    voiceControlsRef.current?.toggleListening();
   };
 
   const handleAttachFile = (file: File) => {
@@ -2689,7 +2990,14 @@ function App() {
   );
 
   return (
-    <div className={`app-container app-shell ${sidebarCollapsed ? 'navigation-collapsed' : ''}`} data-state={speechPlaybackState === 'SPEAKING' ? 'speaking' : agentState}>
+    <div
+      className={`app-container app-shell ${sidebarCollapsed ? 'navigation-collapsed' : ''}`}
+      data-state={speechPlaybackState === 'SPEAKING' ? 'speaking' : agentState}
+      data-theme={experiencePreferences.theme}
+      data-density={experiencePreferences.density}
+      data-motion={experiencePreferences.motion === 'reduced' || (experiencePreferences.motion === 'system' && systemReducedMotion) ? 'reduced' : 'full'}
+      data-animations={experiencePreferences.animationsEnabled ? 'enabled' : 'disabled'}
+    >
       <CommandTopNavigation
         backendOnline={backendOnline}
         ollamaOnline={isConnected}
@@ -2735,7 +3043,11 @@ function App() {
               onGestureAction={onGestureAction}
               onHeadRotation={setAvatarHeadRotation}
               onStatusChange={onVisionStatusChange}
-              onAgentMode={mode => setAgentState(current => current === 'executing' ? current : mode)}
+              onAgentMode={onAgentModeChange}
+              assistantState={avatarState}
+              preferredLanguage={experiencePreferences.preferredLanguage}
+              onPreferredLanguageChange={(preferredLanguage: InteractionLanguage) => updateExperiencePreferences({ preferredLanguage })}
+              onVoiceControlsReady={onVoiceControlsReady}
             />
           </Suspense>
         </div>
@@ -3131,6 +3443,8 @@ function App() {
                 )}
               </div>
             )}
+            {activeView === 'personal-manager' && <PersonalManager />}
+            {activeView === 'smart-pc' && <SmartPC />}
             {activeView === 'knowledge' && (
               <KnowledgeHub
                 messages={messages}
@@ -3139,6 +3453,8 @@ function App() {
                 backendOnline={backendOnline}
                 ollamaConnected={isConnected}
                 activeModel={selectedModel || configuredModel}
+                openaiConfigured={openaiConfigured}
+                selectedProvider={selectedProvider}
                 onRunPrompt={prompt => {
                   setActiveView('command-center');
                   void handleSend(prompt);
@@ -3148,20 +3464,247 @@ function App() {
             )}
             {activeView === 'settings' && (
               <div className="workspace-settings">
+                <section className="experience-settings" aria-labelledby="experience-settings-title">
+                  <div>
+                    <span className="eyebrow">CLIRO EXPERIENCE</span>
+                    <h3 id="experience-settings-title">Assistant and accessibility</h3>
+                    <p>These preferences stay in this browser. Language and response style are sent with chat requests so the selected provider can follow them.</p>
+                  </div>
+                  <label>
+                    Communication style
+                    <select
+                      value={experiencePreferences.assistantStyle}
+                      onChange={event => updateExperiencePreferences({ assistantStyle: event.target.value as ExperiencePreferences['assistantStyle'] })}
+                    >
+                      <option value="professional">Professional</option>
+                      <option value="friendly">Friendly</option>
+                      <option value="concise">Concise</option>
+                      <option value="detailed">Detailed</option>
+                    </select>
+                  </label>
+                  <label>
+                    Preferred language
+                    <select
+                      value={experiencePreferences.preferredLanguage}
+                      onChange={event => updateExperiencePreferences({ preferredLanguage: event.target.value as InteractionLanguage })}
+                    >
+                      <option value="auto">Automatic</option>
+                      <option value="en-IN">English</option>
+                      <option value="ta-IN">Tamil</option>
+                      <option value="tanglish">Tanglish</option>
+                    </select>
+                  </label>
+                  <label>
+                    Theme
+                    <select
+                      value={experiencePreferences.theme}
+                      onChange={event => updateExperiencePreferences({ theme: event.target.value as ExperiencePreferences['theme'] })}
+                    >
+                      <option value="holographic">Holographic cyan</option>
+                      <option value="midnight">Midnight blue</option>
+                      <option value="high-contrast">High contrast</option>
+                    </select>
+                  </label>
+                  <label>
+                    UI density
+                    <select
+                      value={experiencePreferences.density}
+                      onChange={event => updateExperiencePreferences({ density: event.target.value as ExperiencePreferences['density'] })}
+                    >
+                      <option value="comfortable">Comfortable</option>
+                      <option value="compact">Compact</option>
+                    </select>
+                  </label>
+                  <label>
+                    Motion preference
+                    <select
+                      value={experiencePreferences.motion}
+                      onChange={event => updateExperiencePreferences({ motion: event.target.value as ExperiencePreferences['motion'] })}
+                    >
+                      <option value="system">Follow system</option>
+                      <option value="reduced">Reduce motion</option>
+                    </select>
+                  </label>
+                  <label className="memory-setting-toggle">
+                    <input
+                      type="checkbox"
+                      checked={experiencePreferences.animationsEnabled}
+                      onChange={event => updateExperiencePreferences({ animationsEnabled: event.target.checked })}
+                    />
+                    Enable assistant animations
+                  </label>
+                  {experiencePreferencesNotice && <p role="alert">{experiencePreferencesNotice}</p>}
+                  <p role="status">Browser voice recognition support and available Tamil voices vary by browser and operating system. Voice starts only after you explicitly enable it.</p>
+                </section>
+                <section className="memory-settings" aria-labelledby="memory-settings-title">
+                  <div>
+                    <span className="eyebrow">PERSONAL MEMORY</span>
+                    <h3 id="memory-settings-title">Approved local memories</h3>
+                    <p>Personal memory is optional and off by default. CLIRO only saves memories after you explicitly approve them.</p>
+                  </div>
+                  <label className="memory-setting-toggle">
+                    <input
+                      type="checkbox"
+                      checked={memoryStatus.enabled}
+                      onChange={event => void setPersonalMemoryEnabled(event.target.checked)}
+                    />
+                    Enable personal memory
+                  </label>
+                  <label className="memory-setting-toggle">
+                    <input
+                      type="checkbox"
+                      checked={memoryStatus.cloudSharing}
+                      disabled={!memoryStatus.enabled || !openaiConfigured}
+                      onChange={event => void setPersonalMemoryCloudSharing(event.target.checked)}
+                    />
+                    Share retrieved memories with OpenAI
+                  </label>
+                  <p role="status">
+                    {memoryStatus.count} saved memory/memories · cloud sharing {memoryStatus.cloudSharing ? 'on' : 'off'}.
+                    {' '}Ollama memory retrieval stays local.
+                  </p>
+                  {memoryNotice && <p role="status">{memoryNotice}</p>}
+                  {memoryStatus.enabled && (
+                    <form className="memory-form" onSubmit={savePersonalMemory}>
+                      <label>
+                        Category
+                        <select value={memoryCategory} onChange={event => setMemoryCategory(event.target.value as PersonalMemoryRecord['category'])}>
+                          <option value="general_context">General context</option>
+                          <option value="user_preference">User preference</option>
+                          <option value="project_context">Project context</option>
+                        </select>
+                      </label>
+                      <label>
+                        Title
+                        <input value={memoryTitle} maxLength={80} onChange={event => setMemoryTitle(event.target.value)} />
+                      </label>
+                      <label>
+                        Memory
+                        <textarea value={memoryContent} maxLength={2000} onChange={event => setMemoryContent(event.target.value)} />
+                      </label>
+                      <div className="memory-form-actions">
+                        <button type="submit" className="workspace-action">{editingMemoryId ? 'UPDATE MEMORY' : 'SAVE MEMORY'}</button>
+                        {editingMemoryId && (
+                          <button type="button" className="workspace-action" onClick={() => {
+                            setEditingMemoryId('');
+                            setMemoryTitle('');
+                            setMemoryContent('');
+                            setMemoryCategory('general_context');
+                          }}>CANCEL</button>
+                        )}
+                      </div>
+                    </form>
+                  )}
+                  {memoryStatus.enabled && memoryRecords.length > 0 && (
+                    <div className="memory-list">
+                      {memoryRecords.map(memory => (
+                        <article className="memory-record" key={memory.id}>
+                          <div>
+                            <span>{memory.category.replace('_', ' ').toUpperCase()}</span>
+                            <h4>{memory.title}</h4>
+                            <p>{memory.content}</p>
+                          </div>
+                          <div className="memory-record-actions">
+                            <button type="button" onClick={() => editPersonalMemory(memory)}>EDIT</button>
+                            <button type="button" onClick={() => void deletePersonalMemory(memory.id)}>DELETE</button>
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                  {memoryStatus.enabled && (
+                    <button type="button" className="workspace-action memory-clear" onClick={() => void clearPersonalMemory()}>
+                      CLEAR ALL MEMORIES
+                    </button>
+                  )}
+                  <p>Do not add passwords, API keys, financial details, health details, or other sensitive information.</p>
+                </section>
                 <section className="provider-settings" aria-labelledby="provider-settings-title">
                   <div>
-                    <span className="eyebrow">LANGUAGE PROVIDER</span>
-                    <h3 id="provider-settings-title">Conversation provider</h3>
-                    <p>Verified current facts always use their cited-source provider. This selection applies only to general conversation, never computer actions.</p>
+                    <span className="eyebrow">ADVANCED AI</span>
+                    <h3 id="provider-settings-title">Hybrid intelligence routing</h3>
+                    <p>CLIRO classifies requests locally and keeps Ollama as the default. Cloud requests are used only when OpenAI is explicitly preferred for a routed task or cloud fallback is enabled.</p>
+                    <p>Memory, document, and project context each require their own cloud-sharing consent. The latest actual provider is shown below; no private context is silently transferred.</p>
                     <p>Chat turns are saved in this browser and shown in History. Up to 20 recent turns are sent as context so CLIRO can understand follow-up questions. New session clears the saved conversation.</p>
                   </div>
                   <label>
                     Preferred provider
-                    <select value={selectedProvider} onChange={event => setSelectedProvider(event.target.value === 'OPENAI' ? 'OPENAI' : 'OLLAMA')}>
+                    <select value={selectedProvider} onChange={event => {
+                      const provider = event.target.value === 'OPENAI' ? 'OPENAI' : 'OLLAMA';
+                      setSelectedProvider(provider);
+                      void updateHybridSetting('preferredProvider', provider);
+                    }}>
                       <option value="OLLAMA">Ollama · local</option>
                       <option value="OPENAI" disabled={!openaiConfigured}>OpenAI · {openaiConfigured ? 'configured' : 'not configured'}</option>
                     </select>
                   </label>
+                  <label className="memory-setting-toggle">
+                    <input
+                      type="checkbox"
+                      checked={hybridAIStatus?.automaticRouting ?? true}
+                      onChange={event => void updateHybridSetting('automaticRouting', event.target.checked)}
+                    />
+                    Automatically route by task type
+                  </label>
+                  <label className="memory-setting-toggle">
+                    <input
+                      type="checkbox"
+                      checked={hybridAIStatus?.cloudFallback ?? false}
+                      disabled={!openaiConfigured}
+                      onChange={event => void updateHybridSetting('cloudFallback', event.target.checked)}
+                    />
+                    Allow OpenAI fallback if local Ollama fails
+                  </label>
+                  <label className="memory-setting-toggle">
+                    <input
+                      type="checkbox"
+                      checked={hybridAIStatus?.projectCloudSharing ?? false}
+                      disabled={!openaiConfigured}
+                      onChange={event => void updateHybridSetting('projectCloudSharing', event.target.checked)}
+                    />
+                    Allow local project context to be sent to OpenAI
+                  </label>
+                  <label>
+                    Installed Ollama model
+                    <select
+                      value={hybridAIStatus?.ollama.selectedModel || selectedModel || hybridAIStatus?.ollama.configuredModel || ''}
+                      onChange={event => void updateHybridSetting('selectedOllamaModel', event.target.value)}
+                    >
+                      {(hybridAIStatus?.ollama.models ?? availableModels).map(model => <option key={model} value={model}>{model}</option>)}
+                    </select>
+                  </label>
+                  <label>
+                    Available OpenAI model
+                    <select
+                      value={hybridAIStatus?.selectedOpenAIModel || hybridAIStatus?.openai.configuredModel || ''}
+                      disabled={!openaiConfigured || !(hybridAIStatus?.openai.models.length)}
+                      onChange={event => void updateHybridSetting('selectedOpenAIModel', event.target.value)}
+                    >
+                      {(hybridAIStatus?.openai.models ?? []).map(model => <option key={model} value={model}>{model}</option>)}
+                    </select>
+                  </label>
+                  <div className="hybrid-provider-health">
+                    <article className="workspace-info-card">
+                      <span>OLLAMA · LOCAL</span>
+                      <strong>{hybridAIStatus?.ollama.connected ? 'Connected' : 'Unavailable'}</strong>
+                      <small>{hybridAIStatus?.ollama.selectedModel || configuredModel || 'Model not detected'}</small>
+                      {hybridAIStatus?.ollama.error && <small>{hybridAIStatus.ollama.error}</small>}
+                    </article>
+                    <article className="workspace-info-card">
+                      <span>OPENAI · OPTIONAL CLOUD</span>
+                      <strong>{hybridAIStatus?.openai.connected ? 'Available' : openaiConfigured ? 'Unavailable' : 'Not configured'}</strong>
+                      <small>{hybridAIStatus?.openai.selectedModel || 'No model selected'}</small>
+                      {hybridAIStatus?.openai.error && <small>{hybridAIStatus.openai.error}</small>}
+                    </article>
+                  </div>
+                  <div className="hybrid-usage" aria-label="AI usage summary">
+                    <strong>AI usage · current backend session</strong>
+                    <span>Latest provider: {activeProvider} · selected preference: {selectedProvider}</span>
+                    <span>{aiUsage?.requestCount ?? 0} requests · {aiUsage?.errorCount ?? 0} errors · average {aiUsage?.averageResponseTimeMs === null || aiUsage?.averageResponseTimeMs === undefined ? '—' : `${aiUsage.averageResponseTimeMs} ms`}</span>
+                    <span>Local: {aiUsage?.providerRequests.OLLAMA ?? 0} ({aiUsage?.providerErrors.OLLAMA ?? 0} errors) · Cloud: {aiUsage?.providerRequests.OPENAI ?? 0} ({aiUsage?.providerErrors.OPENAI ?? 0} errors)</span>
+                    <small>{aiUsage?.usageScope || 'No provider requests measured yet.'}</small>
+                  </div>
+                  {hybridNotice && <p role="status">{hybridNotice}</p>}
                   {!openaiConfigured && <p role="status">OpenAI is optional. Configure OPENAI_API_KEY in the backend environment to enable it; the key is never sent to this frontend.</p>}
                   {chatStorageWarning && <p role="status">{chatStorageWarning}</p>}
                   <p role="status">
@@ -3200,6 +3743,7 @@ function App() {
                     />
                     Speak typed responses
                   </label>
+                  <p>Speech output is local browser synthesis. Volume, voice, rate, and pitch are controlled below; no notification sounds play automatically.</p>
                   <label>
                     Preferred voice
                     <select
@@ -3233,7 +3777,12 @@ function App() {
                   {!speechAvailable && <p role="status">Local browser speech synthesis is not available.</p>}
                   {speechAvailable && speechVoices.length === 0 && <p role="status">Loading voices from the browser…</p>}
                   {speechAvailable && speechVoices.length > 0 && !speechPreferences.voiceURI &&
-                    !isFemaleEnglishVoice(selectSpeechVoice(speechVoices))
+                    experiencePreferences.preferredLanguage === 'ta-IN' &&
+                    !speechVoices.some(voice => /^ta(?:-|$)/i.test(voice.lang))
+                    && <p role="status">No Tamil speech voice is available in this browser; the selected fallback voice may not speak Tamil correctly.</p>}
+                  {speechAvailable && speechVoices.length > 0 && !speechPreferences.voiceURI &&
+                    experiencePreferences.preferredLanguage !== 'ta-IN' &&
+                    !isFemaleEnglishVoice(selectSpeechVoice(speechVoices, '', experiencePreferences.preferredLanguage))
                     && <p role="status">No voice is identified as female; an English system voice is selected as a fallback.</p>}
                   <button type="button" className="workspace-action" onClick={() => speechQueueRef.current?.stop()} disabled={!speechAvailable}>
                     STOP SPEECH
@@ -3398,7 +3947,10 @@ function App() {
           configuredModel={configuredModel}
           availableModels={availableModels}
           isProcessing={agentState === 'executing' || agentState === 'thinking'}
-          onSelectModel={setSelectedModel}
+          onSelectModel={model => {
+            setSelectedModel(model);
+            void updateHybridSetting('selectedOllamaModel', model);
+          }}
         />
 
         <section className="nexus-panel activity-feed-panel" aria-label="Request activity" aria-live="polite">
@@ -3421,6 +3973,15 @@ function App() {
             onViewHistory={() => navigateToView('history')}
           />
         </section>
+
+        <nav className="command-module-shortcuts" aria-label="Command center shortcuts">
+          <strong>MODULE SHORTCUTS</strong>
+          <button type="button" onClick={() => navigateToView('settings')}>Memory &amp; AI settings</button>
+          <button type="button" onClick={() => navigateToView('personal-manager')}>Personal Manager</button>
+          <button type="button" onClick={() => navigateToView('knowledge')}>Knowledge Hub</button>
+          <button type="button" onClick={() => navigateToView('smart-pc')}>Smart PC</button>
+          <button type="button" onClick={() => navigateToView('system')}>System overview</button>
+        </nav>
 
         <QuickActions
           imageGenerationConfigured={imageGenerationConfigured}
@@ -3450,8 +4011,20 @@ function App() {
             <i /><i /><i /><i /><i /><i /><i /><i /><i /><i /><i /><i /><i /><i />
           </span>
           <span className="voice-dock-copy">
-            <strong>{visionUiStatus.voiceEnabled ? 'Listening...' : 'Say "Hey Cliro" to start'}</strong>
-            <small>{visionUiStatus.voiceEnabled ? 'Speak a command' : 'Click to toggle voice'}</small>
+            <strong>
+              {avatarState === 'speaking'
+                ? 'Speaking…'
+                : avatarState === 'executing'
+                  ? 'Executing…'
+                  : avatarState === 'thinking'
+                    ? 'Thinking…'
+                    : avatarState === 'error'
+                      ? 'Needs attention'
+                      : visionUiStatus.voiceEnabled
+                        ? 'Listening…'
+                        : 'Voice is off'}
+            </strong>
+            <small>{visionUiStatus.voiceEnabled ? 'Click to stop listening' : 'Click to enable microphone access'}</small>
           </span>
         </button>
       </aside>

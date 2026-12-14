@@ -1,7 +1,8 @@
 import cliroAssistantImg from './assets/cliro-assistant.jpg';
+import EnergyCore from './EnergyCore';
 import type { HeadRotation } from './VisionVoiceControls';
 
-export type AssistantVisualState = 'idle' | 'listening' | 'thinking' | 'speaking' | 'error';
+export type AssistantVisualState = 'idle' | 'listening' | 'thinking' | 'executing' | 'speaking' | 'success' | 'error';
 
 interface Props {
   state: AssistantVisualState;
@@ -86,7 +87,10 @@ export default function HolographicAssistant({ state, mouthOpen = 0, headRotatio
       <div className="assistant-c-hologram" aria-hidden="true">
         <div className="c-holo-ring c-holo-ring-1" />
         <div className="c-holo-ring c-holo-ring-2" />
-        <div className="c-holo-core">C</div>
+        <div className="c-holo-core">
+          <EnergyCore className="assistant-energy-core" width={34} height={34} />
+          <span>C</span>
+        </div>
       </div>
 
       {/* Ambient holographic particles */}

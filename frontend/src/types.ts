@@ -6,4 +6,6 @@ export type ActiveView =
   | 'projects'
   | 'code-analysis'
   | 'knowledge'
+  | 'personal-manager'
+  | 'smart-pc'
   | 'settings';

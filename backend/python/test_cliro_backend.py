@@ -4,11 +4,18 @@ from io import BytesIO
 import json
 import threading
 import unittest
+import tempfile
+from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
 
 import cliro_backend
 from ai_providers import AIProviderError
+from personal_memory import PersonalMemoryStore
+from personal_manager import PersonalManagerStore
+from document_intelligence import DocumentIntelligenceStore
+from smart_pc import SmartPCStore
+from hybrid_intelligence import HybridIntelligenceSettings
 
 
 class PythonGatewayTests(unittest.TestCase):
@@ -39,6 +46,145 @@ class PythonGatewayTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("application/json", content_type)
         self.assertEqual(json.loads(body), {"status": "online", "runtime": "python"})
+
+    def test_memory_api_status_disabled_save_list_update_delete_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            store = PersonalMemoryStore(Path(temporary_directory) / "memory.json")
+            with patch.object(cliro_backend, "_PERSONAL_MEMORY_STORE", store):
+                status, _, body = self.request("GET", "/api/memory/status")
+                self.assertEqual(status, 200)
+                self.assertFalse(json.loads(body)["enabled"])
+
+                status, _, _ = self.request(
+                    "POST",
+                    "/api/memory/status",
+                    {"enabled": True},
+                )
+                self.assertEqual(status, 200)
+
+                status, _, body = self.request(
+                    "POST",
+                    "/api/memory",
+                    {
+                        "approved": True,
+                        "category": "project_context",
+                        "title": "CLIRO project",
+                        "content": "Uses React and Python.",
+                    },
+                )
+                self.assertEqual(status, 201)
+                memory_id = json.loads(body)["memory"]["id"]
+
+                status, _, body = self.request("GET", "/api/memory")
+                self.assertEqual(status, 200)
+                self.assertEqual(len(json.loads(body)["memories"]), 1)
+
+                status, _, body = self.request(
+                    "PATCH",
+                    f"/api/memory/{memory_id}",
+                    {"approved": True, "title": "CLIRO architecture"},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["memory"]["title"], "CLIRO architecture")
+
+                status, _, body = self.request("DELETE", f"/api/memory/{memory_id}")
+                self.assertEqual(status, 200)
+                self.assertTrue(json.loads(body)["deleted"])
+
+    def test_personal_manager_chat_create_and_list_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            store = PersonalManagerStore(Path(temporary_directory) / "manager.json")
+            with patch.object(cliro_backend, "_PERSONAL_MANAGER_STORE", store):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/ai/chat",
+                    {"prompt": "Create a task to complete my project"},
+                )
+                self.assertEqual(status, 200)
+                result = json.loads(body)
+                self.assertEqual(result["provider"], "PYTHON_PERSONAL_MANAGER")
+                self.assertEqual(result["action"]["type"], "TASK_CREATED")
+
+                status, _, body = self.request(
+                    "POST",
+                    "/api/ai/chat",
+                    {"prompt": "Show my pending tasks"},
+                )
+                self.assertEqual(status, 200)
+                result = json.loads(body)
+                self.assertIn("complete my project", result["answer"].lower())
+
+    def test_smart_pc_status_apps_history_and_delete_history_api(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            store = SmartPCStore(Path(temporary_directory) / "smart_pc.json")
+            with patch.object(cliro_backend, "_SMART_PC_STORE", store):
+                status, _, body = self.request("GET", "/api/smart-pc/status")
+                self.assertEqual(status, 200)
+                self.assertIn("approvedRoots", json.loads(body))
+
+                status, _, body = self.request("GET", "/api/smart-pc/apps")
+                self.assertEqual(status, 200)
+                self.assertIn("applications", json.loads(body))
+
+                status, _, body = self.request("GET", "/api/smart-pc/history")
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["history"], [])
+
+                status, _, body = self.request("DELETE", "/api/smart-pc/history")
+                self.assertEqual(status, 200)
+                self.assertTrue(json.loads(body)["cleared"])
+
+    def test_document_status_and_cloud_sharing_api(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            store = DocumentIntelligenceStore(root=Path(temporary_directory) / "documents")
+            with patch.object(cliro_backend, "_DOCUMENT_STORE", store):
+                status, _, body = self.request("GET", "/api/documents/status")
+                self.assertEqual(status, 200)
+                self.assertFalse(json.loads(body)["cloudSharing"])
+
+                status, _, body = self.request(
+                    "POST",
+                    "/api/documents/status",
+                    {"cloudSharing": True},
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(json.loads(body)["cloudSharing"])
+
+    def test_personal_manager_api_crud_and_daily_status(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            store = PersonalManagerStore(Path(temporary_directory) / "manager.json")
+            with patch.object(cliro_backend, "_PERSONAL_MANAGER_STORE", store):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/manager/tasks",
+                    {"title": "Complete CLIRO project", "priority": "high"},
+                )
+                self.assertEqual(status, 201)
+                task_id = json.loads(body)["task"]["id"]
+
+                status, _, body = self.request("PATCH", f"/api/manager/tasks/{task_id}", {"status": "completed"})
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["task"]["status"], "completed")
+
+                status, _, body = self.request("GET", "/api/manager/tasks?status=completed")
+                self.assertEqual(status, 200)
+                self.assertEqual(len(json.loads(body)["tasks"]), 1)
+
+                status, _, body = self.request(
+                    "POST",
+                    "/api/manager/study",
+                    {"subject": "Math", "topic": "Calculus", "plannedDate": "2026-12-15", "startTime": "18:30", "durationMinutes": 90},
+                )
+                self.assertEqual(status, 201)
+                session_id = json.loads(body)["studySession"]["id"]
+
+                status, _, body = self.request("GET", "/api/manager/daily")
+                self.assertEqual(status, 200)
+                self.assertIn("summary", json.loads(body))
+
+                status, _, body = self.request("DELETE", f"/api/manager/study/{session_id}")
+                self.assertEqual(status, 200)
+                self.assertTrue(json.loads(body)["deleted"])
 
     def test_system_status_endpoint_returns_live_system_shape(self) -> None:
         status, _, body = self.request("GET", "/api/status")
@@ -143,12 +289,48 @@ class PythonGatewayTests(unittest.TestCase):
             "answer": "Python Ollama answer.",
             "response": "Python Ollama answer.",
             "provider": "OLLAMA",
+            "model": "qwen3:test",
+            "taskCategory": "technical_explanation",
         })
         chat.assert_called_once_with(
             "Explain inheritance.",
             "qwen3:test",
             [{"role": "user", "content": "What is a class?"}],
         )
+
+    def test_general_chat_applies_validated_experience_preferences(self) -> None:
+        with patch.object(cliro_backend._OLLAMA_PROVIDER, "chat", return_value="Tamil answer.") as chat:
+            status, _, body = self.request(
+                "POST",
+                "/api/ai/chat",
+                {
+                    "prompt": "Explain inheritance.",
+                    "provider": "OLLAMA",
+                    "communicationStyle": "concise",
+                    "responseLanguage": "ta-IN",
+                },
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["answer"], "Tamil answer.")
+        provider_prompt = chat.call_args.args[0]
+        self.assertIn("Answer concisely", provider_prompt)
+        self.assertIn("Respond in Tamil using Tamil script", provider_prompt)
+        self.assertTrue(provider_prompt.endswith("Explain inheritance."))
+
+    def test_general_chat_rejects_unsupported_experience_preference(self) -> None:
+        for preference, expected_error in (
+            ({"communicationStyle": "execute this"}, "Unsupported communication style preference."),
+            ({"communicationStyle": []}, "Unsupported communication style preference."),
+            ({"responseLanguage": []}, "Unsupported response language preference."),
+        ):
+            with self.subTest(preference=preference):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/ai/chat",
+                    {"prompt": "Explain inheritance.", **preference},
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(json.loads(body), {"error": expected_error})
 
     def test_code_request_is_answered_by_ai_instead_of_computer_action_handler(self) -> None:
         with patch.object(
@@ -569,6 +751,207 @@ class PythonGatewayTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), {"analysis": analysis})
         analyze.assert_called_once_with("test-project", "main.py")
+
+    def test_hybrid_intelligence_api_reports_models_without_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            settings = HybridIntelligenceSettings(Path(temporary_directory) / "hybrid.json")
+            with (
+                patch.object(cliro_backend, "_HYBRID_SETTINGS", settings),
+                patch.object(cliro_backend._OLLAMA_PROVIDER, "list_models", return_value=["qwen3:4b"]),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "api_key", ""),
+            ):
+                status, _, body = self.request("GET", "/api/ai/intelligence")
+        result = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["preferredProvider"], "OLLAMA")
+        self.assertTrue(result["automaticRouting"])
+        self.assertFalse(result["cloudFallback"])
+        self.assertEqual(result["ollama"]["models"], ["qwen3:4b"])
+        self.assertFalse(result["openai"]["configured"])
+        self.assertNotIn("apiKey", result)
+
+    def test_hybrid_settings_api_rejects_unrecognized_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            settings = HybridIntelligenceSettings(Path(temporary_directory) / "hybrid.json")
+            with patch.object(cliro_backend, "_HYBRID_SETTINGS", settings):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/ai/intelligence",
+                    {"apiKey": "must-not-be-saved"},
+                )
+        self.assertEqual(status, 400)
+        self.assertIn("Unknown AI setting", json.loads(body)["error"])
+        self.assertFalse(settings.file_path.exists())
+
+    def test_hybrid_settings_only_select_installed_local_models(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            settings = HybridIntelligenceSettings(Path(temporary_directory) / "hybrid.json")
+            with (
+                patch.object(cliro_backend, "_HYBRID_SETTINGS", settings),
+                patch.object(cliro_backend._OLLAMA_PROVIDER, "list_models", return_value=["qwen3:4b"]),
+            ):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/ai/intelligence",
+                    {"selectedOllamaModel": "qwen3:4b"},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["selectedOllamaModel"], "qwen3:4b")
+                status, _, body = self.request(
+                    "POST",
+                    "/api/ai/intelligence",
+                    {"selectedOllamaModel": "missing:70b"},
+                )
+        self.assertEqual(status, 400)
+        self.assertIn("installed Ollama model", json.loads(body)["error"])
+
+    def test_cloud_fallback_never_sends_unshared_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            settings = HybridIntelligenceSettings(Path(temporary_directory) / "hybrid.json")
+            settings.update({"automaticRouting": False, "cloudFallback": True})
+            memories = PersonalMemoryStore(Path(temporary_directory) / "memory.json")
+            memories.set_status(enabled=True)
+            with (
+                patch.object(cliro_backend, "_HYBRID_SETTINGS", settings),
+                patch.object(cliro_backend, "_PERSONAL_MEMORY_STORE", memories),
+                patch("cliro_backend.retrieve_memory_context", return_value="PRIVATE MEMORY"),
+                patch.object(cliro_backend._OLLAMA_PROVIDER, "chat", side_effect=AIProviderError("offline")),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "api_key", "test-key"),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "chat") as openai_chat,
+            ):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/ai/chat",
+                    {"prompt": "Help me debug this Python function.", "provider": "OLLAMA"},
+                )
+        self.assertEqual(status, 502)
+        self.assertEqual(json.loads(body)["error"], "offline")
+        openai_chat.assert_not_called()
+
+    def test_cloud_fallback_requires_explicit_setting_and_can_succeed_without_private_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            settings = HybridIntelligenceSettings(Path(temporary_directory) / "hybrid.json")
+            settings.update({"automaticRouting": False, "cloudFallback": True})
+            memories = PersonalMemoryStore(Path(temporary_directory) / "memory.json")
+            with (
+                patch.object(cliro_backend, "_HYBRID_SETTINGS", settings),
+                patch.object(cliro_backend, "_PERSONAL_MEMORY_STORE", memories),
+                patch.object(cliro_backend._OLLAMA_PROVIDER, "chat", side_effect=AIProviderError("offline")),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "api_key", "test-key"),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "chat", return_value="Cloud answer."),
+            ):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/ai/chat",
+                    {"prompt": "Help me debug this Python function.", "provider": "OLLAMA"},
+                )
+        result = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["provider"], "OPENAI")
+        self.assertEqual(result["answer"], "Cloud answer.")
+        self.assertEqual(result["taskCategory"], "coding_assistance")
+
+    def test_cloud_fallback_can_send_memory_only_after_memory_cloud_consent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            settings = HybridIntelligenceSettings(Path(temporary_directory) / "hybrid.json")
+            settings.update({"automaticRouting": False, "cloudFallback": True})
+            memories = PersonalMemoryStore(Path(temporary_directory) / "memory.json")
+            memories.set_status(enabled=True, cloud_sharing=True)
+            with (
+                patch.object(cliro_backend, "_HYBRID_SETTINGS", settings),
+                patch.object(cliro_backend, "_PERSONAL_MEMORY_STORE", memories),
+                patch("cliro_backend.retrieve_memory_context", return_value="Approved memory context"),
+                patch.object(cliro_backend._OLLAMA_PROVIDER, "chat", side_effect=AIProviderError("offline")),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "api_key", "test-key"),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "chat", return_value="Cloud answer.") as openai_chat,
+            ):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/ai/chat",
+                    {"prompt": "Help me debug this Python function.", "provider": "OLLAMA"},
+                )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["provider"], "OPENAI")
+        self.assertIn("Approved memory context", openai_chat.call_args.args[0])
+
+    def test_project_context_is_not_sent_to_openai_without_explicit_consent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            settings = HybridIntelligenceSettings(Path(temporary_directory) / "hybrid.json")
+            settings.update({"automaticRouting": False})
+            with (
+                patch.object(cliro_backend, "_HYBRID_SETTINGS", settings),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "api_key", "test-key"),
+                patch("cliro_backend.assistant_context", return_value=({"id": "p", "name": "Private"}, "local project source")),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "chat") as openai_chat,
+            ):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/projects/p/ask",
+                    {"question": "Explain this project.", "provider": "OPENAI"},
+                )
+        self.assertEqual(status, 403)
+        self.assertIn("Project context sharing is disabled", json.loads(body)["error"])
+        openai_chat.assert_not_called()
+
+    def test_project_context_can_be_shared_only_after_explicit_consent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            settings = HybridIntelligenceSettings(Path(temporary_directory) / "hybrid.json")
+            settings.update({"automaticRouting": False, "projectCloudSharing": True})
+            with (
+                patch.object(cliro_backend, "_HYBRID_SETTINGS", settings),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "api_key", "test-key"),
+                patch("cliro_backend.assistant_context", return_value=({"id": "p", "name": "Private"}, "local project source")),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "chat", return_value="Project answer.") as openai_chat,
+            ):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/projects/p/ask",
+                    {"question": "Explain this project.", "provider": "OPENAI"},
+                )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["provider"], "OPENAI")
+        self.assertEqual(json.loads(body)["answer"], "Project answer.")
+        openai_chat.assert_called_once_with("local project source", model=None)
+
+    def test_document_provider_choice_is_manual_but_still_requires_cloud_consent(self) -> None:
+        chunks = [{
+            "documentId": "doc-id",
+            "documentName": "policy.txt",
+            "pageNumber": 1,
+            "chunkIndex": 0,
+            "text": "The policy requires review.",
+            "similarity": 0.8,
+        }]
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            settings = HybridIntelligenceSettings(Path(temporary_directory) / "hybrid.json")
+            with (
+                patch.object(cliro_backend, "_HYBRID_SETTINGS", settings),
+                patch.object(cliro_backend, "_DOCUMENT_STORE") as mocked_store,
+                patch.object(cliro_backend._OPENAI_PROVIDER, "api_key", "test-key"),
+                patch.object(cliro_backend._OPENAI_PROVIDER, "chat", return_value="Document answer.") as openai_chat,
+            ):
+                mocked_store.status.return_value = {"cloudSharing": False}
+                status, _, body = self.request(
+                    "POST",
+                    "/api/documents/ask",
+                    {"question": "What does this document say?", "provider": "OPENAI"},
+                )
+                self.assertEqual(status, 403)
+                self.assertIn("Cloud document sharing is disabled", json.loads(body)["error"])
+                openai_chat.assert_not_called()
+
+                mocked_store.status.return_value = {"cloudSharing": True}
+                mocked_store.retrieve.return_value = chunks
+                status, _, body = self.request(
+                    "POST",
+                    "/api/documents/ask",
+                    {"question": "What does this document say?", "provider": "OPENAI"},
+                )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["provider"], "OPENAI")
+        self.assertEqual(json.loads(body)["sources"][0]["documentName"], "policy.txt")
+        self.assertEqual(json.loads(body)["sources"][0]["pageNumber"], 1)
+        self.assertEqual(openai_chat.call_count, 1)
 
 
 if __name__ == "__main__":

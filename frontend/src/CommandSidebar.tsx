@@ -33,6 +33,8 @@ const entries: NavEntry[] = [
   { id: 'projects', label: 'Projects', detail: 'Build & manage', icon: 'folder', view: 'projects' },
   { id: 'code-analysis', label: 'Code Analysis', detail: 'Static analysis', icon: 'code', view: 'code-analysis' },
   { id: 'system', label: 'System Monitor', detail: 'Live telemetry', icon: 'activity', view: 'system' },
+  { id: 'personal-manager', label: 'Personal Manager', detail: 'Tasks & planning', icon: 'agent', view: 'personal-manager' },
+  { id: 'smart-pc', label: 'Smart PC', detail: 'Desktop assistant', icon: 'activity', view: 'smart-pc' },
   { id: 'history', label: 'History', detail: 'Past conversations', icon: 'history', view: 'history' },
   { id: 'knowledge', label: 'Knowledge Hub', detail: 'Not configured', icon: 'book', unavailable: true },
   { id: 'settings', label: 'Settings', detail: 'Personalize CLIRO', icon: 'settings', view: 'settings' }
@@ -57,6 +59,8 @@ export default function CommandSidebar({
     projects: 'projects',
     'code-analysis': 'code-analysis',
     knowledge: 'knowledge',
+    'personal-manager': 'personal-manager',
+    'smart-pc': 'smart-pc',
     settings: 'settings'
   };
   const selectedItem = activeView === 'agent' ? agentSection : routeItem[activeView];

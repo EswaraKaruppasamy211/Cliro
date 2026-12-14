@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
 import type { ActiveView } from './types';
 
 interface KnowledgeProject {
@@ -14,6 +15,26 @@ interface KnowledgeMessage {
   createdAt: string;
 }
 
+interface UploadedDocument {
+  id: string;
+  name: string;
+  type: 'pdf' | 'txt';
+  sizeBytes: number;
+  createdAt: string;
+  chunkCount: number;
+  pageCount: number;
+  status: string;
+  ocrNotice?: string;
+}
+
+interface DocumentSource {
+  documentId: string;
+  documentName: string;
+  pageNumber: number | null;
+  chunkIndex: number;
+  similarity: number;
+}
+
 interface Props {
   messages: KnowledgeMessage[];
   projects: KnowledgeProject[];
@@ -21,8 +42,24 @@ interface Props {
   backendOnline: boolean | null;
   ollamaConnected: boolean;
   activeModel: string;
+  openaiConfigured: boolean;
+  selectedProvider: 'OLLAMA' | 'OPENAI';
   onRunPrompt: (prompt: string) => void;
   onNavigate: (view: ActiveView) => void;
+}
+
+const apiUrl = (path: string) => {
+  const baseUrl = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+  return baseUrl ? `${baseUrl}${path}` : path;
+};
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, init);
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data && typeof data.error === 'string' ? data.error : `Request failed with HTTP ${response.status}.`);
+  }
+  return data as T;
 }
 
 const CAPABILITY_GUIDES = [
@@ -71,10 +108,118 @@ export default function KnowledgeHub({
   backendOnline,
   ollamaConnected,
   activeModel,
+  openaiConfigured,
+  selectedProvider,
   onRunPrompt,
   onNavigate
 }: Props) {
   const [searchQuery, setSearchQuery] = useState('');
+  const [documents, setDocuments] = useState<UploadedDocument[]>([]);
+  const [selectedDocumentIds, setSelectedDocumentIds] = useState<string[]>([]);
+  const [cloudSharing, setCloudSharing] = useState(false);
+  const [documentNotice, setDocumentNotice] = useState('');
+  const [documentQuestion, setDocumentQuestion] = useState('');
+  const [documentAnswer, setDocumentAnswer] = useState('');
+  const [documentSources, setDocumentSources] = useState<DocumentSource[]>([]);
+  const [documentProvider, setDocumentProvider] = useState<'OLLAMA' | 'OPENAI'>(selectedProvider);
+  const [uploading, setUploading] = useState(false);
+
+  const refreshDocuments = async () => {
+    try {
+      const [status, result] = await Promise.all([
+        requestJson<{ cloudSharing: boolean }>(apiUrl('/api/documents/status')),
+        requestJson<{ documents: UploadedDocument[] }>(apiUrl('/api/documents'))
+      ]);
+      setCloudSharing(status.cloudSharing);
+      setDocuments(result.documents);
+    } catch (error) {
+      setDocumentNotice(error instanceof Error ? error.message : 'Documents could not be loaded.');
+    }
+  };
+
+  useEffect(() => {
+    void refreshDocuments();
+  }, []);
+
+  const uploadDocument = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const input = event.currentTarget.elements.namedItem('document-file') as HTMLInputElement | null;
+    const file = input?.files?.[0];
+    if (!file) {
+      setDocumentNotice('Choose a PDF or TXT file first.');
+      return;
+    }
+    setUploading(true);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const result = await requestJson<{ document: UploadedDocument }>(apiUrl('/api/documents/upload'), {
+        method: 'POST',
+        body: formData
+      });
+      setDocumentNotice(`Indexed ${result.document.name} with ${result.document.chunkCount} chunks.`);
+      setSelectedDocumentIds(current => [...current, result.document.id]);
+      event.currentTarget.reset();
+      await refreshDocuments();
+    } catch (error) {
+      setDocumentNotice(error instanceof Error ? error.message : 'Document upload failed.');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const setDocumentCloudSharing = async (enabled: boolean) => {
+    try {
+      await requestJson(apiUrl('/api/documents/status'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cloudSharing: enabled })
+      });
+      setCloudSharing(enabled);
+      setDocumentNotice(enabled ? 'Cloud document sharing enabled.' : 'Cloud document sharing disabled.');
+    } catch (error) {
+      setDocumentNotice(error instanceof Error ? error.message : 'Cloud-sharing setting could not be changed.');
+    }
+  };
+
+  const deleteDocument = async (documentId: string) => {
+    if (!window.confirm('Delete this uploaded document and index?')) return;
+    try {
+      await requestJson(apiUrl(`/api/documents/${encodeURIComponent(documentId)}`), { method: 'DELETE' });
+      setSelectedDocumentIds(current => current.filter(id => id !== documentId));
+      setDocumentNotice('Document deleted.');
+      await refreshDocuments();
+    } catch (error) {
+      setDocumentNotice(error instanceof Error ? error.message : 'Document could not be deleted.');
+    }
+  };
+
+  const askDocuments = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!documentQuestion.trim()) return;
+    setDocumentAnswer('');
+    setDocumentSources([]);
+    try {
+      const result = await requestJson<{
+        answer: string;
+        sources: DocumentSource[];
+        missingInformation: boolean;
+      }>(apiUrl('/api/documents/ask'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          question: documentQuestion,
+          documentIds: selectedDocumentIds,
+          provider: documentProvider
+        })
+      });
+      setDocumentAnswer(result.answer);
+      setDocumentSources(result.sources);
+      setDocumentNotice(result.missingInformation ? 'No relevant document text was found.' : 'Answer generated from retrieved document context.');
+    } catch (error) {
+      setDocumentNotice(error instanceof Error ? error.message : 'Document question could not be answered.');
+    }
+  };
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const matchingMessages = normalizedQuery
@@ -100,6 +245,98 @@ export default function KnowledgeHub({
           <small>{ollamaConnected ? 'Local inference active' : 'Connect Ollama or configure OpenAI'}</small>
         </article>
       </div>
+
+      <section className="knowledge-section document-intelligence" aria-label="Document Intelligence RAG">
+        <div className="knowledge-section-head">
+          <div>
+            <span className="eyebrow">DOCUMENT INTELLIGENCE</span>
+            <h3>Upload, index, and ask</h3>
+          </div>
+        </div>
+        <form className="document-upload-form" onSubmit={uploadDocument}>
+          <label>
+            PDF or TXT
+            <input name="document-file" type="file" accept=".pdf,.txt,application/pdf,text/plain" disabled={uploading} />
+          </label>
+          <button type="submit" className="workspace-action" disabled={uploading}>
+            {uploading ? 'INDEXING...' : 'UPLOAD & INDEX'}
+          </button>
+        </form>
+        <label className="document-cloud-toggle">
+          <input
+            type="checkbox"
+            checked={cloudSharing}
+            onChange={event => void setDocumentCloudSharing(event.target.checked)}
+          />
+          Allow document context to be sent to OpenAI
+        </label>
+        <label className="document-provider-select">
+          Question provider
+          <select value={documentProvider} onChange={event => setDocumentProvider(event.target.value === 'OPENAI' ? 'OPENAI' : 'OLLAMA')}>
+            <option value="OLLAMA">Ollama · local</option>
+            <option value="OPENAI" disabled={!openaiConfigured}>OpenAI · {openaiConfigured ? 'configured' : 'not configured'}</option>
+          </select>
+        </label>
+        <p className="document-privacy-note">
+          Local embeddings use Ollama `nomic-embed-text:latest` when available. Cloud sharing is off by default.
+        </p>
+        {documentNotice && <p className="document-notice" role="status">{documentNotice}</p>}
+
+        <div className="document-list">
+          {documents.length === 0 ? (
+            <p className="workspace-empty">No PDF or TXT documents uploaded yet.</p>
+          ) : documents.map(document => (
+            <article className="document-card" key={document.id}>
+              <label className="document-select">
+                <input
+                  type="checkbox"
+                  checked={selectedDocumentIds.includes(document.id)}
+                  onChange={event => setSelectedDocumentIds(current => event.target.checked
+                    ? [...current, document.id]
+                    : current.filter(id => id !== document.id))}
+                />
+                <span>
+                  <strong>{document.name}</strong>
+                  <small>{document.type.toUpperCase()} · {document.chunkCount} chunks · {document.status}</small>
+                </span>
+              </label>
+              <button type="button" className="action-pill" onClick={() => void deleteDocument(document.id)}>DELETE</button>
+            </article>
+          ))}
+        </div>
+
+        <form className="document-question-form" onSubmit={askDocuments}>
+          <label>
+            Ask selected documents
+            <textarea
+              value={documentQuestion}
+              maxLength={2000}
+              onChange={event => setDocumentQuestion(event.target.value)}
+              placeholder="Summarize this document or find a specific rule..."
+            />
+          </label>
+          <button type="submit" className="workspace-action" disabled={!documentQuestion.trim() || selectedDocumentIds.length === 0}>
+            ASK DOCUMENTS
+          </button>
+        </form>
+
+        {documentAnswer && (
+          <section className="document-answer" aria-label="Document answer">
+            <h4>Document answer</h4>
+            <p>{documentAnswer}</p>
+            {documentSources.length > 0 && (
+              <div className="document-sources">
+                <strong>Sources</strong>
+                {documentSources.map((source, index) => (
+                  <span key={`${source.documentId}-${source.chunkIndex}-${index}`}>
+                    {source.documentName}{source.pageNumber ? ` · page ${source.pageNumber}` : ''} · chunk {source.chunkIndex + 1}
+                  </span>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+      </section>
 
       <section className="knowledge-section" aria-label="Search session knowledge">
         <div className="knowledge-section-head">

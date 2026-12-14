@@ -12,6 +12,8 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
+from email.parser import BytesParser
+from email.policy import default
 
 from ai_providers import (
     AIProviderError,
@@ -58,6 +60,42 @@ from project_generator import (
     create_project_plan,
     generate_and_create_project,
 )
+from personal_memory import (
+    MemoryError,
+    PersonalMemoryStore,
+    retrieve_memory_context,
+)
+from personal_manager import (
+    PersonalManagerError,
+    PersonalManagerStore,
+)
+from document_intelligence import (
+    DocumentError,
+    DocumentIntelligenceStore,
+)
+from hybrid_intelligence import (
+    AIUsageTracker,
+    HybridContextManager,
+    HybridIntelligenceSettings,
+    TASK_CATEGORIES,
+    classify_task,
+    select_ollama_model,
+    select_provider,
+    start_timer,
+)
+from smart_pc import (
+    SmartPCError,
+    SmartPCStore,
+    execute_workflow,
+    get_applications,
+    get_largest_folders,
+    get_system_overview,
+    open_approved_file,
+    reveal_approved_file,
+    get_approved_roots,
+    search_files,
+    search_folders,
+)
 
 
 load_backend_environment()
@@ -70,6 +108,13 @@ _OLLAMA_PROVIDER = OllamaProvider()
 _OPENAI_PROVIDER = OpenAIProvider()
 _PERMISSION_ENGINE = PermissionEngine()
 _PENDING_PROJECT_APPROVALS: dict[str, dict[str, Any]] = {}
+_PERSONAL_MEMORY_STORE = PersonalMemoryStore()
+_PERSONAL_MANAGER_STORE = PersonalManagerStore()
+_DOCUMENT_STORE = DocumentIntelligenceStore()
+_SMART_PC_STORE = SmartPCStore()
+_HYBRID_SETTINGS = HybridIntelligenceSettings()
+_AI_USAGE = AIUsageTracker()
+_HYBRID_CONTEXT = HybridContextManager()
 _GESTURE_ACTION_PLANS = {
     "OPEN_ANTIGRAVITY": {"actions": [{"type": "OPEN_APPLICATION", "application": "Antigravity"}]},
     "VOLUME_UP": {"actions": [{"type": "PRESS_KEY", "key": "VOLUME_UP"}]},
@@ -77,6 +122,27 @@ _GESTURE_ACTION_PLANS = {
     "MINIMIZE_WINDOWS": {"actions": [{"type": "MINIMIZE_ALL_WINDOWS"}]},
     "LOCK_SCREEN": {"actions": [{"type": "LOCK_WORKSTATION"}]},
 }
+
+
+def _tracked_provider_call(provider_name: str, action: Callable[[], str]) -> str:
+    started = start_timer()
+    try:
+        answer = action()
+    except AIProviderError:
+        _AI_USAGE.record(provider_name, (start_timer() - started) * 1000, failed=True)
+        raise
+    _AI_USAGE.record(provider_name, (start_timer() - started) * 1000)
+    return answer
+
+
+def _safe_manager_date(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo)
+        return parsed
+    except ValueError:
+        return datetime.min.replace(tzinfo=datetime.now().astimezone().tzinfo)
 
 
 def _detect_project_template(prompt: str) -> str:
@@ -131,6 +197,10 @@ def _derive_project_name(prompt: str, template: str) -> str:
 def _parse_project_creation_request(prompt: str) -> dict[str, str] | None:
     normalized = " ".join(prompt.strip().split())
     if not normalized:
+        return None
+    if re.search(r"^(?:please\s+)?(?:create|add|make)\s+(?:a\s+)?(?:task|reminder)\b", normalized, re.I):
+        return None
+    if re.search(r"^(?:please\s+)?(?:remind me|create|add|make)\b.*\bstudy session\b", normalized, re.I):
         return None
     if re.search(r"\b(?:run|test|build|analy[sz]e|open|delete|remove)\b", normalized, re.IGNORECASE) and not re.search(
         r"\b(?:create|make|generate|new|scaffold|setup|set up)\b.{0,40}\bproject\b",
@@ -261,6 +331,190 @@ class CliroHandler(BaseHTTPRequestHandler):
         if route == "/api/python/health":
             self._send_json(200, {"status": "online", "runtime": "python"})
             return
+        if route == "/api/ai/intelligence":
+            if not self._has_safe_read_permission("readAiProviders"):
+                self._send_json(403, {"error": "Permission denied to read AI intelligence settings."})
+                return
+            settings = _HYBRID_SETTINGS.status(os.environ.get("CLIRO_AI_PROVIDER", "OLLAMA").upper())
+            try:
+                ollama_models = _OLLAMA_PROVIDER.list_models()
+                ollama_error = ""
+                ollama_connected = True
+                ollama_models_discovered = True
+            except AIProviderError as error:
+                ollama_models = []
+                ollama_error = str(error)
+                ollama_connected = False
+                ollama_models_discovered = False
+            openai_models: list[str] = []
+            openai_error = ""
+            if _OPENAI_PROVIDER.configured:
+                try:
+                    openai_models = _OPENAI_PROVIDER.list_models()
+                    openai_connected = True
+                except AIProviderError as error:
+                    openai_error = str(error)
+                    openai_connected = False
+            else:
+                openai_connected = False
+            selection_warnings: list[str] = []
+            saved_ollama_model = settings.get("selectedOllamaModel")
+            ollama_selected_model = saved_ollama_model or _OLLAMA_PROVIDER.configured_model
+            if saved_ollama_model and ollama_models_discovered and saved_ollama_model not in ollama_models:
+                selection_warnings.append(
+                    f"Saved Ollama model '{saved_ollama_model}' is unavailable; choose an installed model."
+                )
+                ollama_selected_model = select_ollama_model(
+                    "general_conversation",
+                    None,
+                    ollama_models,
+                    _OLLAMA_PROVIDER.configured_model,
+                )
+            saved_openai_model = settings.get("selectedOpenAIModel")
+            openai_selected_model = saved_openai_model or (
+                _OPENAI_PROVIDER.configured_model if _OPENAI_PROVIDER.configured else ""
+            )
+            if saved_openai_model and openai_connected and saved_openai_model not in openai_models:
+                selection_warnings.append(
+                    f"Saved OpenAI model '{saved_openai_model}' is unavailable; choose an available model."
+                )
+                openai_selected_model = _OPENAI_PROVIDER.configured_model if _OPENAI_PROVIDER.configured_model in openai_models else (
+                    openai_models[0] if openai_models else ""
+                )
+            self._send_json(200, {
+                **settings,
+                "taskCategories": sorted(TASK_CATEGORIES),
+                "selectionWarning": " ".join(selection_warnings),
+                "ollama": {
+                    "connected": ollama_connected,
+                    "configuredModel": _OLLAMA_PROVIDER.configured_model,
+                    "selectedModel": ollama_selected_model,
+                    "models": ollama_models,
+                    "error": ollama_error,
+                },
+                "openai": {
+                    "configured": _OPENAI_PROVIDER.configured,
+                    "connected": openai_connected,
+                    "configuredModel": _OPENAI_PROVIDER.configured_model if _OPENAI_PROVIDER.configured else "",
+                    "selectedModel": openai_selected_model,
+                    "models": openai_models,
+                    "error": openai_error,
+                },
+            })
+            return
+        if route == "/api/ai/usage":
+            if not self._has_safe_read_permission("readAiProviders"):
+                self._send_json(403, {"error": "Permission denied to read AI usage."})
+                return
+            self._send_json(200, _AI_USAGE.snapshot())
+            return
+        if route == "/api/memory/status":
+            self._send_json(200, _PERSONAL_MEMORY_STORE.status())
+            return
+        if route == "/api/memory":
+            self._send_json(200, {"memories": _PERSONAL_MEMORY_STORE.list_memories()})
+            return
+        if route == "/api/manager/status":
+            self._send_json(200, _PERSONAL_MANAGER_STORE.status())
+            return
+        if route == "/api/manager/tasks":
+            query = parse_qs(urlsplit(self.path).query)
+            try:
+                tasks = _PERSONAL_MANAGER_STORE.list_tasks(
+                    query.get("status", [None])[0],
+                    query.get("priority", [None])[0],
+                )
+                self._send_json(200, {"tasks": tasks})
+            except PersonalManagerError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/manager/reminders":
+            self._send_json(200, {"reminders": _PERSONAL_MANAGER_STORE.list_reminders()})
+            return
+        if route == "/api/manager/reminders/due":
+            due = _PERSONAL_MANAGER_STORE.acknowledge_due_reminders()
+            self._send_json(200, {"reminders": due, "newNotifications": len(due)})
+            return
+        if route == "/api/manager/study":
+            self._send_json(200, {"studySessions": _PERSONAL_MANAGER_STORE.list_study_sessions()})
+            return
+        if route == "/api/manager/daily":
+            now = datetime.now().astimezone()
+            tasks = _PERSONAL_MANAGER_STORE.list_tasks()
+            sessions = _PERSONAL_MANAGER_STORE.list_study_sessions()
+            today = now.date().isoformat()
+            pending = [task for task in tasks if task["status"] == "pending"]
+            completed = [task for task in tasks if task["status"] == "completed"]
+            today_tasks = [
+                task for task in tasks
+                if task.get("dueDate") and _safe_manager_date(task["dueDate"]).date().isoformat() == today
+            ]
+            overdue = [
+                task for task in pending
+                if task.get("dueDate") and _safe_manager_date(task["dueDate"]) < now
+            ]
+            today_sessions = [session for session in sessions if session["plannedDate"] == today]
+            self._send_json(200, {
+                "date": today,
+                "timezone": now.tzname() or "Local",
+                "todayTasks": today_tasks,
+                "pendingTasks": pending,
+                "completedTasks": completed,
+                "overdueTasks": overdue,
+                "todayStudySessions": today_sessions,
+                "summary": _PERSONAL_MANAGER_STORE.status(),
+            })
+            return
+        if route == "/api/documents/status":
+            self._send_json(200, _DOCUMENT_STORE.status())
+            return
+        if route == "/api/documents":
+            self._send_json(200, {"documents": _DOCUMENT_STORE.list_documents()})
+            return
+        if route == "/api/smart-pc/status":
+            self._send_json(200, _SMART_PC_STORE.status())
+            return
+        if route == "/api/smart-pc/system":
+            self._send_json(200, get_system_overview())
+            return
+        if route == "/api/smart-pc/storage":
+            overview = get_system_overview()
+            self._send_json(200, {"volumes": overview["volumes"], "summary": overview["memory"]})
+            return
+        if route == "/api/smart-pc/apps":
+            self._send_json(200, {"applications": get_applications()})
+            return
+        if route == "/api/smart-pc/history":
+            self._send_json(200, {"history": _SMART_PC_STORE.history()})
+            return
+        if route == "/api/smart-pc/search":
+            query = parse_qs(urlsplit(self.path).query)
+            kind = query.get("kind", ["files"])[0]
+            try:
+                if kind == "folders":
+                    results = search_folders(
+                        query.get("root", [None])[0],
+                        query.get("name", [""])[0],
+                    )
+                else:
+                    results = search_files(
+                        query.get("root", [None])[0],
+                        query.get("name", [""])[0],
+                        query.get("extension", [""])[0],
+                        query.get("modifiedAfter", [None])[0],
+                    )
+                self._send_json(200, {"results": results})
+            except SmartPCError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/smart-pc/largest-folders":
+            query = parse_qs(urlsplit(self.path).query)
+            try:
+                folders = get_largest_folders(query.get("root", [None])[0])
+                self._send_json(200, {"folders": folders})
+            except SmartPCError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
         if route == "/api/projects":
             if not self._has_safe_read_permission("listUserProjects"):
                 self._send_json(403, {"error": "Permission denied to list projects."})
@@ -301,14 +555,19 @@ class CliroHandler(BaseHTTPRequestHandler):
             if not self._has_safe_read_permission("readAiProviders"):
                 self._send_json(403, {"error": "Permission denied to read AI provider status."})
                 return
+            hybrid_settings = _HYBRID_SETTINGS.status(
+                os.environ.get("CLIRO_AI_PROVIDER", "OLLAMA").upper()
+            )
             self._send_json(200, {
                 "preferredProvider": select_language_provider(
                     None,
                     _OPENAI_PROVIDER.configured,
-                    os.environ.get("CLIRO_AI_PROVIDER", "OLLAMA"),
+                    hybrid_settings["preferredProvider"],
                 ),
                 "openaiConfigured": _OPENAI_PROVIDER.configured,
                 "ollamaConnected": _OLLAMA_PROVIDER.check_connection(),
+                "automaticRouting": hybrid_settings["automaticRouting"],
+                "cloudFallback": hybrid_settings["cloudFallback"],
                 "imageGenerationConfigured": (
                     _OPENAI_PROVIDER.configured
                     and os.environ.get("IMAGE_GENERATION_PROVIDER", "").strip().lower() == "openai"
@@ -338,6 +597,394 @@ class CliroHandler(BaseHTTPRequestHandler):
         if not self._check_origin():
             return
         route = urlsplit(self.path).path
+        if route == "/api/ai/intelligence":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict):
+                    raise ValueError("AI settings must be a JSON object.")
+                if (
+                    "selectedOllamaModel" in parsed
+                    and isinstance(parsed["selectedOllamaModel"], str)
+                    and parsed["selectedOllamaModel"]
+                ):
+                    models = _OLLAMA_PROVIDER.list_models()
+                    if parsed["selectedOllamaModel"] not in models:
+                        raise ValueError("Select an installed Ollama model.")
+                if (
+                    "selectedOpenAIModel" in parsed
+                    and isinstance(parsed["selectedOpenAIModel"], str)
+                    and parsed["selectedOpenAIModel"]
+                ):
+                    if not _OPENAI_PROVIDER.configured:
+                        raise ValueError("OpenAI is not configured.")
+                    models = _OPENAI_PROVIDER.list_models()
+                    if parsed["selectedOpenAIModel"] not in models:
+                        raise ValueError("Select an available OpenAI model.")
+                if (
+                    parsed.get("cloudFallback") is True
+                    or parsed.get("projectCloudSharing") is True
+                ) and not _OPENAI_PROVIDER.configured:
+                    raise ValueError("Configure OpenAI before enabling cloud features.")
+                updated = _HYBRID_SETTINGS.update(
+                    parsed,
+                    os.environ.get("CLIRO_AI_PROVIDER", "OLLAMA").upper(),
+                )
+                self._send_json(200, updated)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except AIProviderError as error:
+                self._send_json(502, {"error": str(error)})
+            except ValueError as error:
+                self._send_json(400, {"error": str(error)})
+            return
+        if route == "/api/smart-pc/file/open" or route == "/api/smart-pc/file/reveal":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict):
+                    raise SmartPCError("File operation request must be a JSON object.")
+                approved = parsed.get("approved") is True
+                path = parsed.get("path")
+                if route.endswith("/open"):
+                    result = open_approved_file(path, approved)
+                else:
+                    result = reveal_approved_file(path, approved)
+                _SMART_PC_STORE.log_action(
+                    "OPEN_FILE" if route.endswith("/open") else "REVEAL_FILE",
+                    str(path or ""),
+                    "APPROVED" if approved else "DENIED",
+                    "SUCCESS" if result["verified"] else "FAILED",
+                    "" if result["verified"] else result["message"],
+                )
+                self._send_json(200 if result["verified"] else 403, result)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except (SmartPCError, OSError) as error:
+                self._send_json(error.status_code if isinstance(error, SmartPCError) else 500, {"error": str(error)})
+            return
+        if route == "/api/smart-pc/app":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict):
+                    raise SmartPCError("Application request must be a JSON object.")
+                action_type = parsed.get("action")
+                application = parsed.get("application")
+                approved = parsed.get("approved") is True
+                plan = {"actions": [{"type": action_type, "application": application}]}
+                if not authorize_computer_action_plan(plan, approved, _PERMISSION_ENGINE):
+                    result = {"verified": False, "type": "PERMISSION_DENIED", "message": "Application action permission denied."}
+                else:
+                    result = execute_computer_action_plan(plan)
+                _SMART_PC_STORE.log_action(
+                    str(action_type or "APPLICATION_ACTION"),
+                    str(application or ""),
+                    "APPROVED" if approved else "DENIED",
+                    "SUCCESS" if result.get("verified") else "FAILED",
+                    "" if result.get("verified") else result.get("message", ""),
+                )
+                self._send_json(200 if result.get("verified") else 403, result)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except SmartPCError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/smart-pc/workflow":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict):
+                    raise SmartPCError("Workflow request must be a JSON object.")
+                result = execute_workflow(
+                    str(parsed.get("name", "")),
+                    parsed.get("approved") is True,
+                    _PERMISSION_ENGINE,
+                    _SMART_PC_STORE,
+                )
+                status = 200 if result["verified"] or result["type"] == "WORKFLOW_APPROVAL_REQUIRED" else 422
+                self._send_json(status, result)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except SmartPCError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/memory/status":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict):
+                    raise MemoryError("Memory status request must be a JSON object.")
+                enabled = parsed.get("enabled")
+                cloud_sharing = parsed.get("cloudSharing")
+                if enabled is not None and not isinstance(enabled, bool):
+                    raise MemoryError("enabled must be a boolean.")
+                if cloud_sharing is not None and not isinstance(cloud_sharing, bool):
+                    raise MemoryError("cloudSharing must be a boolean.")
+                if enabled is None and cloud_sharing is None:
+                    raise MemoryError("enabled or cloudSharing is required.")
+                self._send_json(200, _PERSONAL_MEMORY_STORE.set_status(
+                    enabled if isinstance(enabled, bool) else None,
+                    cloud_sharing if isinstance(cloud_sharing, bool) else None,
+                ))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except MemoryError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/memory":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict):
+                    raise MemoryError("Memory save request must be a JSON object.")
+                if parsed.get("approved") is not True:
+                    raise MemoryError("Saving memory requires explicit approval.")
+                memory = _PERSONAL_MEMORY_STORE.save_memory(
+                    parsed.get("category"),
+                    parsed.get("title"),
+                    parsed.get("content"),
+                )
+                self._send_json(201, {"memory": memory, "saved": True})
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except MemoryError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        memory_update = re.fullmatch(r"/api/memory/([^/]+)", route)
+        if memory_update:
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict):
+                    raise MemoryError("Memory update request must be a JSON object.")
+                if parsed.get("approved") is not True:
+                    raise MemoryError("Updating memory requires explicit approval.")
+                memory = _PERSONAL_MEMORY_STORE.update_memory(
+                    memory_update.group(1),
+                    parsed.get("category"),
+                    parsed.get("title"),
+                    parsed.get("content"),
+                )
+                self._send_json(200, {"memory": memory, "updated": True})
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except MemoryError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/manager/tasks":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict):
+                    raise PersonalManagerError("Task request must be a JSON object.")
+                task = _PERSONAL_MANAGER_STORE.create_task(
+                    parsed.get("title"),
+                    parsed.get("description", ""),
+                    parsed.get("priority", "medium"),
+                    parsed.get("dueDate"),
+                )
+                self._send_json(201, {"task": task})
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except PersonalManagerError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/manager/reminders":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict):
+                    raise PersonalManagerError("Reminder request must be a JSON object.")
+                reminder = _PERSONAL_MANAGER_STORE.create_reminder(
+                    parsed.get("title"),
+                    parsed.get("remindAt"),
+                    parsed.get("description", ""),
+                )
+                self._send_json(201, {"reminder": reminder})
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except PersonalManagerError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/manager/study":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict):
+                    raise PersonalManagerError("Study-session request must be a JSON object.")
+                session = _PERSONAL_MANAGER_STORE.create_study_session(
+                    parsed.get("subject"),
+                    parsed.get("topic"),
+                    parsed.get("plannedDate"),
+                    parsed.get("startTime"),
+                    parsed.get("durationMinutes"),
+                )
+                self._send_json(201, {"studySession": session})
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except PersonalManagerError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/documents/status":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict) or not isinstance(parsed.get("cloudSharing"), bool):
+                    raise DocumentError("cloudSharing must be a boolean.")
+                self._send_json(200, _DOCUMENT_STORE.set_cloud_sharing(parsed["cloudSharing"]))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except DocumentError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/documents/upload":
+            content_type = self.headers.get("Content-Type", "")
+            if not content_type.lower().startswith("multipart/form-data"):
+                self._send_json(415, {"error": "Multipart document upload is required."})
+                return
+            body = self._read_request_body(max_bytes=21 * 1024 * 1024)
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                filename, content = self._parse_document_upload(content_type, body or b"")
+                document = _DOCUMENT_STORE.upload(filename, content)
+                self._send_json(201, {"document": document})
+            except DocumentError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/documents/ask":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict):
+                    raise DocumentError("Document question request must be a JSON object.")
+                question = parsed.get("question")
+                if not isinstance(question, str) or not question.strip():
+                    raise DocumentError("A document question is required.")
+                document_ids = parsed.get("documentIds")
+                if document_ids is not None and (
+                    not isinstance(document_ids, list)
+                    or not all(isinstance(item, str) for item in document_ids)
+                ):
+                    raise DocumentError("documentIds must be a list of document IDs.")
+                settings = _HYBRID_SETTINGS.status(
+                    os.environ.get("CLIRO_AI_PROVIDER", "OLLAMA").upper()
+                )
+                provider_name = select_provider(
+                    (
+                        "document_summarization"
+                        if re.search(r"\b(?:summari[sz]e|summary)\b", question, re.I)
+                        else "document_question_answering"
+                    ),
+                    settings["preferredProvider"],
+                    settings["automaticRouting"]
+                    and not (
+                        isinstance(parsed.get("provider"), str)
+                        and parsed.get("provider").upper() in {"OLLAMA", "OPENAI"}
+                    ),
+                    parsed.get("provider"),
+                    _OPENAI_PROVIDER.configured,
+                )
+                status = _DOCUMENT_STORE.status()
+                if provider_name == "OPENAI" and not _OPENAI_PROVIDER.configured:
+                    self._send_json(503, {"error": "OpenAI is not configured or available."})
+                    return
+                if provider_name == "OPENAI" and not status["cloudSharing"]:
+                    self._send_json(403, {
+                        "error": "Cloud document sharing is disabled. Enable it explicitly before sending document context to OpenAI.",
+                    })
+                    return
+                chunks = _DOCUMENT_STORE.retrieve(
+                    question.strip(),
+                    document_ids if isinstance(document_ids, list) else None,
+                )
+                if not chunks:
+                    self._send_json(200, {
+                        "answer": "I couldn't find relevant text in the selected uploaded documents.",
+                        "response": "I couldn't find relevant text in the selected uploaded documents.",
+                        "provider": provider_name,
+                        "sources": [],
+                        "missingInformation": True,
+                    })
+                    return
+                context = "\n\n".join(
+                    f"[Source: {chunk['documentName']}" +
+                    (f", page {chunk['pageNumber']}" if chunk["pageNumber"] is not None else "") +
+                    f"]\n{chunk['text']}"
+                    for chunk in chunks
+                )
+                prompt = _HYBRID_CONTEXT.compose(
+                    "Answer only from the retrieved document content below. "
+                    "Never invent facts. If the answer is unavailable, say so. "
+                    "Distinguish document facts from general explanation and include source references.\n\n"
+                    + "\n\nQuestion: "
+                    + question.strip(),
+                    {"documents": context},
+                    provider_name,
+                    {"documents"} if status["cloudSharing"] else set(),
+                )
+                if provider_name == "OPENAI":
+                    answer = _tracked_provider_call(
+                        provider_name,
+                        lambda: _OPENAI_PROVIDER.chat(
+                            prompt,
+                            model=settings.get("selectedOpenAIModel") or None,
+                        ),
+                    )
+                else:
+                    answer = _tracked_provider_call(
+                        provider_name,
+                        lambda: _OLLAMA_PROVIDER.chat(
+                            prompt,
+                            settings.get("selectedOllamaModel") or None,
+                        ),
+                    )
+                sources = [{
+                    "documentId": chunk["documentId"],
+                    "documentName": chunk["documentName"],
+                    "pageNumber": chunk["pageNumber"],
+                    "chunkIndex": chunk["chunkIndex"],
+                    "similarity": chunk["similarity"],
+                } for chunk in chunks]
+                self._send_json(200, {
+                    "answer": answer,
+                    "response": answer,
+                    "provider": provider_name,
+                    "sources": sources,
+                    "missingInformation": False,
+                })
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except DocumentError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            except AIProviderError as error:
+                self._send_json(502, {"error": str(error)})
+            return
         if route == "/api/gesture/action":
             body = self._read_request_body()
             if getattr(self, "_request_rejected", False):
@@ -523,18 +1170,44 @@ class CliroHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": "Invalid JSON request body."})
                     return
                 project, context = assistant_context(project_id, parsed.get("question"))
-                provider_name = select_language_provider(
+                settings = _HYBRID_SETTINGS.status(
+                    os.environ.get("CLIRO_AI_PROVIDER", "OLLAMA").upper()
+                )
+                provider_name = select_provider(
+                    "project_analysis",
+                    settings["preferredProvider"],
+                    settings["automaticRouting"],
                     parsed.get("provider"),
                     _OPENAI_PROVIDER.configured,
-                    os.environ.get("CLIRO_AI_PROVIDER", "OLLAMA"),
                 )
                 if provider_name == "OPENAI":
-                    answer = _OPENAI_PROVIDER.chat(context)
+                    if not _OPENAI_PROVIDER.configured:
+                        self._send_json(503, {"error": "OpenAI is not configured or available."})
+                        return
+                    if not settings["projectCloudSharing"]:
+                        self._send_json(403, {
+                            "error": (
+                                "Project context sharing is disabled. Enable it in Advanced AI Settings "
+                                "before sending local project context to OpenAI."
+                            )
+                        })
+                        return
+                    answer = _tracked_provider_call(
+                        provider_name,
+                        lambda: _OPENAI_PROVIDER.chat(
+                            context,
+                            model=settings.get("selectedOpenAIModel") or None,
+                        ),
+                    )
                 else:
                     model = parsed.get("model")
-                    answer = _OLLAMA_PROVIDER.chat(
-                        context,
-                        model if isinstance(model, str) and model.strip() else None,
+                    answer = _tracked_provider_call(
+                        provider_name,
+                        lambda: _OLLAMA_PROVIDER.chat(
+                            context,
+                            settings.get("selectedOllamaModel")
+                            or (model if isinstance(model, str) and model.strip() else None),
+                        ),
                     )
                 self._send_json(200, {
                     "project": {"id": project["id"], "name": project["name"]},
@@ -612,13 +1285,147 @@ class CliroHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Unknown Python backend route."})
 
     def do_PUT(self) -> None:
-        self._send_json(404, {"error": "Unknown Python backend route."})
+        self._handle_update("PUT")
 
     def do_PATCH(self) -> None:
-        self._send_json(404, {"error": "Unknown Python backend route."})
+        self._handle_update("PATCH")
 
     def do_DELETE(self) -> None:
+        if not self._check_origin():
+            return
+        route = urlsplit(self.path).path
+        if route == "/api/memory":
+            body = self._read_request_body()
+            if getattr(self, "_request_rejected", False):
+                return
+            try:
+                parsed = json.loads(body or b"{}")
+                if not isinstance(parsed, dict) or parsed.get("confirmed") is not True:
+                    raise MemoryError("Clearing all memories requires explicit confirmation.")
+                count = _PERSONAL_MEMORY_STORE.clear()
+                self._send_json(200, {"cleared": True, "count": count})
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON request body."})
+            except MemoryError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        memory_match = re.fullmatch(r"/api/memory/([^/]+)", route)
+        if memory_match:
+            try:
+                deleted = _PERSONAL_MEMORY_STORE.delete_memory(memory_match.group(1))
+                self._send_json(200, {"deleted": deleted})
+            except MemoryError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        task_match = re.fullmatch(r"/api/manager/tasks/([^/]+)", route)
+        if task_match:
+            try:
+                self._send_json(200, {"deleted": _PERSONAL_MANAGER_STORE.delete_task(task_match.group(1))})
+            except PersonalManagerError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        reminder_match = re.fullmatch(r"/api/manager/reminders/([^/]+)", route)
+        if reminder_match:
+            try:
+                self._send_json(200, {"deleted": _PERSONAL_MANAGER_STORE.delete_reminder(reminder_match.group(1))})
+            except PersonalManagerError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        study_match = re.fullmatch(r"/api/manager/study/([^/]+)", route)
+        if study_match:
+            try:
+                self._send_json(200, {"deleted": _PERSONAL_MANAGER_STORE.delete_study_session(study_match.group(1))})
+            except PersonalManagerError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        if route == "/api/smart-pc/history":
+            try:
+                count = _SMART_PC_STORE.clear_history()
+                self._send_json(200, {"cleared": True, "count": count})
+            except SmartPCError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
+        document_match = re.fullmatch(r"/api/documents/([^/]+)", route)
+        if document_match:
+            try:
+                deleted = _DOCUMENT_STORE.delete_document(document_match.group(1))
+                self._send_json(200, {"deleted": deleted})
+            except DocumentError as error:
+                self._send_json(error.status_code, {"error": str(error)})
+            return
         self._send_json(404, {"error": "Unknown Python backend route."})
+
+    def _handle_update(self, method: str) -> None:
+        del method
+        if not self._check_origin():
+            return
+        route = urlsplit(self.path).path
+        body = self._read_request_body()
+        if getattr(self, "_request_rejected", False):
+            return
+        try:
+            parsed = json.loads(body or b"{}")
+            if not isinstance(parsed, dict):
+                raise PersonalManagerError("Update request must be a JSON object.")
+            task_match = re.fullmatch(r"/api/manager/tasks/([^/]+)", route)
+            if task_match:
+                self._send_json(200, {"task": _PERSONAL_MANAGER_STORE.update_task(task_match.group(1), parsed)})
+                return
+            reminder_match = re.fullmatch(r"/api/manager/reminders/([^/]+)", route)
+            if reminder_match:
+                self._send_json(200, {"reminder": _PERSONAL_MANAGER_STORE.update_reminder(reminder_match.group(1), parsed)})
+                return
+            study_match = re.fullmatch(r"/api/manager/study/([^/]+)", route)
+            if study_match:
+                self._send_json(200, {"studySession": _PERSONAL_MANAGER_STORE.update_study_session(study_match.group(1), parsed)})
+                return
+            memory_match = re.fullmatch(r"/api/memory/([^/]+)", route)
+            if memory_match:
+                if parsed.get("approved") is not True:
+                    raise MemoryError("Updating memory requires explicit approval.")
+                memory = _PERSONAL_MEMORY_STORE.update_memory(
+                    memory_match.group(1),
+                    parsed.get("category"),
+                    parsed.get("title"),
+                    parsed.get("content"),
+                )
+                self._send_json(200, {"memory": memory, "updated": True})
+                return
+            self._send_json(404, {"error": "Unknown Python backend route."})
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"error": "Invalid JSON request body."})
+        except (MemoryError, PersonalManagerError) as error:
+            self._send_json(error.status_code, {"error": str(error)})
+
+    def _handle_memory_update(self, method: str) -> None:
+        del method
+        if not self._check_origin():
+            return
+        route = urlsplit(self.path).path
+        memory_match = re.fullmatch(r"/api/memory/([^/]+)", route)
+        if not memory_match:
+            self._send_json(404, {"error": "Unknown Python backend route."})
+            return
+        body = self._read_request_body()
+        if getattr(self, "_request_rejected", False):
+            return
+        try:
+            parsed = json.loads(body or b"{}")
+            if not isinstance(parsed, dict):
+                raise MemoryError("Memory update request must be a JSON object.")
+            if parsed.get("approved") is not True:
+                raise MemoryError("Updating memory requires explicit approval.")
+            memory = _PERSONAL_MEMORY_STORE.update_memory(
+                memory_match.group(1),
+                parsed.get("category"),
+                parsed.get("title"),
+                parsed.get("content"),
+            )
+            self._send_json(200, {"memory": memory, "updated": True})
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"error": "Invalid JSON request body."})
+        except MemoryError as error:
+            self._send_json(error.status_code, {"error": str(error)})
 
     def _local_datetime_result(self, body_bytes: bytes) -> dict[str, str] | None:
         try:
@@ -862,6 +1669,207 @@ class CliroHandler(BaseHTTPRequestHandler):
                     "provider": "PYTHON_PROJECT_WORKSPACE",
                 }
 
+        manager_show = re.search(
+            r"\b(?:show|list|view|what(?:'s)?|which)\b.*\b(?:pending tasks?|tasks?|today(?:'s)? (?:plan|schedule)|overdue tasks?|my (?:work|schedule))\b",
+            prompt,
+            re.I,
+        )
+        if manager_show:
+            tasks = _PERSONAL_MANAGER_STORE.list_tasks()
+            now = datetime.now().astimezone()
+            pending = [task for task in tasks if task["status"] == "pending"]
+            overdue = [
+                task for task in pending
+                if task.get("dueDate") and _safe_manager_date(task["dueDate"]) < now
+            ]
+            if re.search(r"\boverdue\b", prompt, re.I):
+                selected = overdue
+                heading = "Overdue tasks"
+            elif re.search(r"\bcompleted\b", prompt, re.I):
+                selected = [task for task in tasks if task["status"] == "completed"]
+                heading = "Completed tasks"
+            else:
+                selected = pending
+                heading = "Pending tasks"
+            lines = [f"{index}. {task['title']} ({task['priority']} priority)" for index, task in enumerate(selected, start=1)]
+            answer = f"{heading}: " + ("None." if not lines else "\n" + "\n".join(lines))
+            return {
+                "type": "AI_RESPONSE",
+                "answer": answer,
+                "response": answer,
+                "provider": "PYTHON_PERSONAL_MANAGER",
+            }
+
+        today_request = re.search(r"\b(?:what should I work on today|today(?:'s)? (?:plan|schedule)|what is on my (?:plan|schedule) today)\b", prompt, re.I)
+        if today_request:
+            result = {
+                "tasks": _PERSONAL_MANAGER_STORE.list_tasks(status="pending"),
+                "studySessions": _PERSONAL_MANAGER_STORE.list_study_sessions(),
+                "summary": _PERSONAL_MANAGER_STORE.status(),
+            }
+            today = datetime.now().astimezone().date().isoformat()
+            selected_tasks = [
+                task for task in result["tasks"]
+                if not task.get("dueDate") or _safe_manager_date(task["dueDate"]).date().isoformat() == today
+            ]
+            sessions = [session for session in result["studySessions"] if session["plannedDate"] == today]
+            lines = [f"- {task['title']} ({task['priority']})" for task in selected_tasks[:20]]
+            session_lines = [f"- {session['subject']}: {session['topic']} at {session['startTime']} ({session['durationMinutes']} min)" for session in sessions]
+            answer = "Today's plan:\n" + "\n".join(lines or ["- No tasks due today."])
+            if session_lines:
+                answer += "\nStudy sessions:\n" + "\n".join(session_lines)
+            return {
+                "type": "AI_RESPONSE",
+                "answer": answer,
+                "response": answer,
+                "provider": "PYTHON_PERSONAL_MANAGER",
+            }
+
+        create_task_match = re.search(
+            r"^(?:please\s+)?(?:create|add|make)\s+(?:a\s+)?task\s+(?:to\s+)?(.+)$",
+            prompt.strip(),
+            re.I,
+        )
+        if create_task_match:
+            try:
+                task = _PERSONAL_MANAGER_STORE.create_task(create_task_match.group(1).strip())
+                answer = f"Created task '{task['title']}' with medium priority."
+                return {
+                    "type": "ACTION_RESULT",
+                    "action": {"type": "TASK_CREATED", "verified": True, "message": answer, "task": task},
+                    "answer": answer,
+                    "response": answer,
+                    "provider": "PYTHON_PERSONAL_MANAGER",
+                }
+            except PersonalManagerError as error:
+                return {
+                    "type": "ACTION_RESULT",
+                    "action": {"type": "TASK_CREATE_FAILED", "verified": False, "message": str(error)},
+                    "answer": str(error),
+                    "response": str(error),
+                    "provider": "PYTHON_PERSONAL_MANAGER",
+                }
+
+        mark_task_match = re.search(
+            r"^(?:please\s+)?mark\s+(?:the\s+)?(.+?)\s+(?:as\s+)?(?:completed|done)$",
+            prompt.strip(),
+            re.I,
+        )
+        if mark_task_match:
+            title_fragment = mark_task_match.group(1).strip().casefold()
+            task = next(
+                (item for item in _PERSONAL_MANAGER_STORE.list_tasks()
+                 if title_fragment in item["title"].casefold()),
+                None,
+            )
+            if task:
+                updated = _PERSONAL_MANAGER_STORE.update_task(task["id"], {"status": "completed"})
+                answer = f"Marked task '{updated['title']}' as completed."
+            else:
+                answer = "I couldn't find a matching task to mark completed."
+            return {
+                "type": "AI_RESPONSE",
+                "answer": answer,
+                "response": answer,
+                "provider": "PYTHON_PERSONAL_MANAGER",
+            }
+
+        reminder_match = re.search(
+            r"^(?:please\s+)?remind me(?: about)?(?: to)?\s+(.+)$",
+            prompt.strip(),
+            re.I,
+        )
+        if reminder_match:
+            text = reminder_match.group(1).strip()
+            time_match = re.search(r"\b(?:at\s+)?([01]?\d|2[0-3]):([0-5]\d)\b", text)
+            if time_match:
+                title = re.sub(r"\s+(?:at\s*)?[0-2]?\d:[0-5]\d$", "", text, flags=re.I).strip()
+                now = datetime.now().astimezone()
+                remind_at = now.replace(
+                    hour=int(time_match.group(1)),
+                    minute=int(time_match.group(2)),
+                    second=0,
+                    microsecond=0,
+                )
+                if remind_at <= now:
+                    remind_at += timedelta(days=1)
+                try:
+                    reminder = _PERSONAL_MANAGER_STORE.create_reminder(title or text, remind_at.isoformat())
+                    answer = f"Reminder set for {remind_at.strftime('%Y-%m-%d %H:%M')} local time while CLIRO is running."
+                    return {
+                        "type": "ACTION_RESULT",
+                        "action": {"type": "REMINDER_CREATED", "verified": True, "message": answer, "reminder": reminder},
+                        "answer": answer,
+                        "response": answer,
+                        "provider": "PYTHON_PERSONAL_MANAGER",
+                    }
+                except PersonalManagerError as error:
+                    answer = str(error)
+            else:
+                answer = "Please include a specific reminder time in HH:MM format, for example: remind me to study at 18:30."
+            return {
+                "type": "AI_RESPONSE",
+                "answer": answer,
+                "response": answer,
+                "provider": "PYTHON_PERSONAL_MANAGER",
+            }
+
+        if re.search(r"\b(?:how much storage|storage available|free (?:disk|storage)|disk (?:space|usage)|available storage)\b", prompt, re.I):
+            overview = get_system_overview()
+            lines = ["Local storage summary:"]
+            for volume in overview["volumes"]:
+                lines.append(
+                    f"- {volume['mount']}: "
+                    f"{round(volume['freeBytes'] / (1024**3), 1)} GB free of "
+                    f"{round(volume['totalBytes'] / (1024**3), 1)} GB"
+                )
+            answer = "\n".join(lines)
+            return {"type": "AI_RESPONSE", "answer": answer, "response": answer, "provider": "PYTHON_SMART_PC"}
+
+        if re.search(r"\b(?:show my running applications|running applications|which apps are running)\b", prompt, re.I):
+            applications = get_applications()
+            running = [app["name"] for app in applications if app["running"]]
+            answer = "Running approved applications:\n" + ("\n".join(f"- {name}" for name in running) if running else "- None detected")
+            return {"type": "AI_RESPONSE", "answer": answer, "response": answer, "provider": "PYTHON_SMART_PC"}
+
+        if re.search(r"\b(?:prepare (?:my )?(?:development|dev)|open (?:my )?development workspace)\b", prompt, re.I):
+            workflow = {
+                "name": "Development workspace",
+                "steps": [
+                    {"type": "OPEN_APPLICATION", "application": "Visual Studio Code"},
+                    {"type": "OPEN_FOLDER", "folder": "Projects"},
+                ],
+            }
+            answer = "Prepared workflow proposal:\n- Open Visual Studio Code\n- Open the approved CLIRO projects folder\n\nExplicit approval is required before execution."
+            return {
+                "type": "ACTION_RESULT",
+                "action": {
+                    "type": "WORKFLOW_APPROVAL_REQUIRED",
+                    "verified": False,
+                    "workflow": workflow,
+                    "message": answer,
+                },
+                "answer": answer,
+                "response": answer,
+                "provider": "PYTHON_SMART_PC",
+            }
+
+        file_request = re.search(r"\b(?:find|search for)\s+(?:my\s+)?([^\s]+)\s+files?\b", prompt, re.I)
+        if file_request:
+            try:
+                roots = get_approved_roots()
+                project_roots = [str(root) for root in roots if "CLIROProjects" in str(root) or "Cliro" in str(root)]
+                root = project_roots[0] if project_roots else (str(roots[0]) if roots else "")
+                extension = file_request.group(1).strip().lower()
+                if not extension.startswith("."):
+                    extension = "." + extension
+                results = search_files(root, "", extension)
+                names = [f"- {result['name']} ({result['path']})" for result in results[:20]]
+                answer = "Matching approved files:\n" + ("\n".join(names) if names else "- No matching files found.")
+            except SmartPCError as error:
+                answer = str(error)
+            return {"type": "AI_RESPONSE", "answer": answer, "response": answer, "provider": "PYTHON_SMART_PC"}
+
         if is_current_fact_query(prompt) and is_tamil_nadu_cm_query(prompt):
             return _current_tamil_nadu_cm_result()
 
@@ -897,33 +1905,152 @@ class CliroHandler(BaseHTTPRequestHandler):
         except ValueError as error:
             raise ChatRequestError(str(error)) from error
 
-        provider_name = select_language_provider(
+        task_category = classify_task(prompt)
+        settings = _HYBRID_SETTINGS.status(
+            os.environ.get("CLIRO_AI_PROVIDER", "OLLAMA").upper()
+        )
+        provider_name = select_provider(
+            task_category,
+            settings["preferredProvider"],
+            settings["automaticRouting"],
             body.get("provider"),
             _OPENAI_PROVIDER.configured,
-            os.environ.get("CLIRO_AI_PROVIDER", "OLLAMA"),
         )
-        if provider_name == "OPENAI":
-            answer = _OPENAI_PROVIDER.chat(prompt, history)
-        else:
-            model = body.get("model")
+        memory_context = retrieve_memory_context(
+            _PERSONAL_MEMORY_STORE,
+            prompt,
+            provider_name,
+        )
+        memory_status = _PERSONAL_MEMORY_STORE.status()
+        provider_prompt = _HYBRID_CONTEXT.compose(
+            prompt,
+            {"personal memory": memory_context},
+            provider_name,
+            {"personal memory"} if memory_status["cloudSharing"] else set(),
+        )
+        style_instructions = {
+            "professional": "Use a professional, clear, and respectful communication style.",
+            "friendly": "Use a friendly, warm, and conversational communication style.",
+            "concise": "Answer concisely and prioritize the most useful information.",
+            "detailed": "Give a thorough, well-structured explanation with useful context.",
+        }
+        language_instructions = {
+            "en-IN": "Respond in clear English unless the user explicitly requests another language.",
+            "ta-IN": "Respond in Tamil using Tamil script unless the user explicitly requests another language.",
+            "tanglish": (
+                "Respond in natural Tanglish: Tamil written in Latin script mixed with English, "
+                "unless the user explicitly requests another language."
+            ),
+        }
+        communication_style = body.get("communicationStyle")
+        response_language = body.get("responseLanguage")
+        if communication_style is not None and (
+            not isinstance(communication_style, str) or communication_style not in style_instructions
+        ):
+            raise ChatRequestError("Unsupported communication style preference.")
+        if response_language is not None and (
+            not isinstance(response_language, str)
+            or response_language not in {"auto", *language_instructions}
+        ):
+            raise ChatRequestError("Unsupported response language preference.")
+        response_preferences = [
+            instruction
+            for value, mapping in (
+                (communication_style, style_instructions),
+                (response_language, language_instructions),
+            )
+            if value is not None and value != "auto"
+            for instruction in [mapping[value]]
+        ]
+        if response_preferences:
+            provider_prompt = (
+                "User experience preferences (follow unless the user requests otherwise): "
+                + " ".join(response_preferences)
+                + "\n\n"
+                + provider_prompt
+            )
+        requested_model = body.get("model")
+        saved_model = settings.get("selectedOllamaModel")
+        if provider_name == "OLLAMA" and saved_model:
+            try:
+                available_models = _OLLAMA_PROVIDER.list_models()
+                models_discovered = True
+            except AIProviderError:
+                available_models = []
+                models_discovered = False
+            if models_discovered and saved_model not in available_models:
+                raise ChatRequestError(
+                    f"Selected Ollama model '{saved_model}' is unavailable. "
+                    f"Available models: {', '.join(available_models[:12]) or 'none'}."
+                )
+        selected_model = saved_model or (
+            requested_model if isinstance(requested_model, str) and requested_model.strip() else None
+        )
+        if not selected_model:
+            try:
+                available_models = _OLLAMA_PROVIDER.list_models()
+            except AIProviderError:
+                available_models = []
+            selected_model = select_ollama_model(
+                task_category,
+                None,
+                available_models,
+                _OLLAMA_PROVIDER.configured_model,
+            )
+
+        def request_provider(name: str) -> str:
+            if name == "OPENAI":
+                return _tracked_provider_call(
+                    name,
+                    lambda: _OPENAI_PROVIDER.chat(
+                        provider_prompt,
+                        history,
+                        settings.get("selectedOpenAIModel") or None,
+                    ),
+                )
             if on_chunk is not None:
-                answer = _OLLAMA_PROVIDER.chat(
-                    prompt,
-                    model if isinstance(model, str) and model.strip() else None,
-                    history,
-                    on_chunk=on_chunk,
+                return _tracked_provider_call(
+                    name,
+                    lambda: _OLLAMA_PROVIDER.chat(
+                        provider_prompt,
+                        selected_model,
+                        history,
+                        on_chunk=on_chunk,
+                    ),
                 )
-            else:
-                answer = _OLLAMA_PROVIDER.chat(
-                    prompt,
-                    model if isinstance(model, str) and model.strip() else None,
-                    history,
-                )
+            return _tracked_provider_call(
+                name,
+                lambda: _OLLAMA_PROVIDER.chat(
+                        provider_prompt,
+                        selected_model,
+                        history,
+                ),
+            )
+
+        try:
+            answer = request_provider(provider_name)
+        except AIProviderError:
+            may_fallback = (
+                provider_name == "OLLAMA"
+                and settings["cloudFallback"]
+                and _OPENAI_PROVIDER.configured
+                and not (memory_status["enabled"] and not memory_status["cloudSharing"])
+            )
+            if not may_fallback:
+                raise
+            provider_name = "OPENAI"
+            answer = request_provider(provider_name)
         return {
             "type": "AI_RESPONSE",
             "answer": answer,
             "response": answer,
             "provider": provider_name,
+            "model": (
+                settings.get("selectedOpenAIModel") or _OPENAI_PROVIDER.configured_model
+                if provider_name == "OPENAI"
+                else selected_model
+            ),
+            "taskCategory": task_category,
         }
 
     def _send_chat_event_stream(self, result: dict[str, object], start: bool = True) -> None:
@@ -1059,7 +2186,7 @@ class CliroHandler(BaseHTTPRequestHandler):
         self._send_json(403, {"error": "CORS origin is not allowed."})
         return False
 
-    def _read_request_body(self) -> bytes | None:
+    def _read_request_body(self, max_bytes: int = 16 * 1024 * 1024) -> bytes | None:
         length_header = self.headers.get("Content-Length")
         if not length_header:
             return None
@@ -1069,11 +2196,28 @@ class CliroHandler(BaseHTTPRequestHandler):
             self._request_rejected = True
             self._send_json(400, {"error": "Invalid Content-Length header."})
             return None
-        if length < 0 or length > 16 * 1024 * 1024:
+        if length < 0 or length > max_bytes:
             self._request_rejected = True
-            self._send_json(413, {"error": "Request body exceeds the 16 MB limit."})
+            self._send_json(413, {"error": f"Request body exceeds the {max_bytes // (1024 * 1024)} MB limit."})
             return None
         return self.rfile.read(length)
+
+    def _parse_document_upload(self, content_type: str, body: bytes) -> tuple[str, bytes]:
+        message = BytesParser(policy=default).parsebytes(
+            b"Content-Type: " + content_type.encode("ascii", errors="replace") + b"\r\nMIME-Version: 1.0\r\n\r\n" + body
+        )
+        if not message.is_multipart():
+            raise DocumentError("Document upload was not multipart.")
+        for part in message.iter_parts():
+            disposition = part.get("Content-Disposition", "")
+            if 'name="file"' not in disposition:
+                continue
+            filename = part.get_filename()
+            content = part.get_payload(decode=True)
+            if filename is None or not isinstance(content, bytes):
+                raise DocumentError("The upload must include a file field.")
+            return filename, content
+        raise DocumentError("The upload must include a file field.")
 
     def log_message(self, format_string: str, *args: object) -> None:
         print(f"[CLIRO Python API] {self.address_string()} - {format_string % args}")

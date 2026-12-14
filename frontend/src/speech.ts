@@ -28,14 +28,28 @@ export function isFemaleEnglishVoice(voice: SpeechSynthesisVoice | null): boolea
 
 export function selectSpeechVoice(
   voices: SpeechSynthesisVoice[],
-  preferredVoiceURI = ''
+  preferredVoiceURI = '',
+  preferredLanguage: 'auto' | 'en-IN' | 'ta-IN' | 'tanglish' = 'auto'
 ): SpeechSynthesisVoice | null {
   if (preferredVoiceURI) {
     const preferred = voices.find(voice => voice.voiceURI === preferredVoiceURI);
     if (preferred) return preferred;
   }
+  if (preferredLanguage === 'ta-IN') {
+    const tamil = voices.find(voice => /^ta(?:-|$)/i.test(voice.lang));
+    if (tamil) return tamil;
+  }
   const english = voices.filter(voice => /^en(?:-|$)/i.test(voice.lang));
   if (english.length === 0) return voices.find(voice => voice.default) || voices[0] || null;
+
+  if (preferredLanguage === 'en-IN' || preferredLanguage === 'tanglish') {
+    const indianEnglish = english.filter(voice => /^en-IN$/i.test(voice.lang));
+    if (indianEnglish.length > 0) {
+      return indianEnglish.find(voice => isFemaleEnglishVoice(voice)) ||
+        indianEnglish.find(voice => voice.default) ||
+        indianEnglish[0];
+    }
+  }
 
   const female = english.filter(voice => isFemaleEnglishVoice(voice));
   const priority = ['en-IN', 'en-US', 'en-GB'];

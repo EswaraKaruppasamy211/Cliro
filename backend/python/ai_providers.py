@@ -363,7 +363,45 @@ class OpenAIProvider:
     def configured(self) -> bool:
         return bool(self.api_key)
 
-    def chat(self, prompt: str, history: list[dict[str, str]] | None = None) -> str:
+    def list_models(self) -> list[str]:
+        if not self.configured:
+            raise AIProviderError("OpenAI is not configured.")
+        request = Request(
+            "https://api.openai.com/v1/models",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            data = _request_json(request, HEALTH_TIMEOUT_SECONDS)
+        except AIProviderError as error:
+            detail = str(error).replace(self.api_key, "[redacted]") if self.api_key else str(error)
+            raise AIProviderError(f"OpenAI model listing failed: {detail}") from None
+        models = data.get("data")
+        if not isinstance(models, list):
+            raise AIProviderError("OpenAI returned an invalid model list.")
+        return sorted({
+            item["id"]
+            for item in models
+            if isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and item["id"].lower().startswith(("gpt-", "o1", "o3", "o4", "chatgpt-"))
+        })
+
+    def check_connection(self) -> bool:
+        try:
+            self.list_models()
+            return True
+        except AIProviderError:
+            return False
+
+    def chat(
+        self,
+        prompt: str,
+        history: list[dict[str, str]] | None = None,
+        model: str | None = None,
+    ) -> str:
         if not self.configured:
             raise AIProviderError("OpenAI is not configured. Set OPENAI_API_KEY in the backend environment.")
 
@@ -372,7 +410,7 @@ class OpenAIProvider:
             if retry:
                 system_prompt += DIRECT_RETRY_INSTRUCTION
             payload = {
-                "model": self.configured_model,
+                "model": model or self.configured_model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     *(history or []),

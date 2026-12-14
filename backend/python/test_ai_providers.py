@@ -240,6 +240,28 @@ class AIProviderTests(unittest.TestCase):
         self.assertEqual(captured["authorization"], "Bearer test-secret")
         self.assertNotIn("test-secret", json.dumps(captured["body"]))
 
+    def test_openai_model_discovery_returns_only_supported_chat_models(self) -> None:
+        captured: dict[str, object] = {}
+        provider = OpenAIProvider(api_key="test-secret")
+
+        def fake_urlopen(request: object, timeout: int) -> _Response:
+            captured["url"] = request.full_url
+            captured["authorization"] = request.get_header("Authorization")
+            return _Response({"data": [
+                {"id": "gpt-4o-mini"},
+                {"id": "text-embedding-3-small"},
+                {"id": "whisper-1"},
+                {"id": "o3-mini"},
+            ]})
+
+        with patch("ai_providers.urlopen", side_effect=fake_urlopen):
+            models = provider.list_models()
+
+        self.assertEqual(models, ["gpt-4o-mini", "o3-mini"])
+        self.assertEqual(captured["url"], "https://api.openai.com/v1/models")
+        self.assertEqual(captured["authorization"], "Bearer test-secret")
+        self.assertNotIn("test-secret", json.dumps(models))
+
     def test_openai_retries_untagged_internal_narration(self) -> None:
         requests: list[dict[str, object]] = []
         responses = [

@@ -38,6 +38,8 @@ const entries: NavEntry[] = [
   { id: 'projects', label: 'Projects', detail: 'Build & manage', icon: 'folder', view: 'projects' },
   { id: 'code-analysis', label: 'Code Lab', detail: 'Static analysis', icon: 'code', view: 'code-analysis' },
   { id: 'system', label: 'System Monitor', detail: 'Live telemetry', icon: 'activity', view: 'system' },
+  { id: 'personal-manager', label: 'Personal Manager', detail: 'Tasks & planning', icon: 'agent', view: 'personal-manager' },
+  { id: 'smart-pc', label: 'Smart PC', detail: 'Desktop assistant', icon: 'activity', view: 'smart-pc' },
   { id: 'history', label: 'History', detail: 'Past sessions', icon: 'history', view: 'history' },
   { id: 'knowledge', label: 'Knowledge Hub', detail: 'Memory & guides', icon: 'book', view: 'knowledge' },
   { id: 'settings', label: 'Settings', detail: 'Preferences', icon: 'settings', view: 'settings' }
@@ -65,6 +67,8 @@ export default function CommandNavigation({
     projects: 'projects',
     'code-analysis': 'code-analysis',
     knowledge: 'knowledge',
+    'personal-manager': 'personal-manager',
+    'smart-pc': 'smart-pc',
     settings: 'settings'
   };
   const selectedItem = activeView === 'agent' ? agentSection : routeItem[activeView];

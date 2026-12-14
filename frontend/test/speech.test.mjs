@@ -28,6 +28,16 @@ test('prefers a female English voice and honors a saved voice selection', () => 
   assert.equal(selectSpeechVoice([]), null);
 });
 
+test('selects a matching Tamil or Indian English speech voice when preferred', () => {
+  const voices = [
+    { name: 'English system voice', lang: 'en-US', default: true, voiceURI: 'english' },
+    { name: 'Tamil system voice', lang: 'ta-IN', default: false, voiceURI: 'tamil' },
+    { name: 'Indian English voice', lang: 'en-IN', default: false, voiceURI: 'indian-english' }
+  ];
+  assert.equal(selectSpeechVoice(voices, '', 'ta-IN').voiceURI, 'tamil');
+  assert.equal(selectSpeechVoice(voices, '', 'en-IN').voiceURI, 'indian-english');
+});
+
 test('speech sanitization removes code, links, citations, metadata, and markdown', () => {
   const cleaned = sanitizeSpeechText(
     "## Result: **Ready.** See [docs](https://example.test). [1]\nSource: private\n```ts\nsecret()\n```\n`do not speak`"

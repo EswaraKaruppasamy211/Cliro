@@ -4,12 +4,19 @@ import { GESTURE_HOLD_MS, GestureRecognizer } from './vision/GestureRecognizer';
 import type { GestureAction, GestureLabel, GesturePhase, LandmarkPoint } from './vision/GestureRecognizer';
 import { getCameraDiagnostics } from './vision/cameraDiagnostics';
 import type { CameraDiagnostics } from './vision/cameraDiagnostics';
+import type { InteractionLanguage } from './experiencePreferences';
 
 type CameraState = 'OFF' | 'INITIALIZING' | 'CONNECTED' | 'PERMISSION DENIED' | 'NOT FOUND' | 'BUSY' | 'ACCESS BLOCKED';
 type HandTrackingState = 'OFF' | 'INITIALIZING' | 'READY' | 'ERROR';
 type FaceTrackingState = 'OFF' | 'INITIALIZING' | 'READY' | 'ERROR';
 type AgentMode = 'idle' | 'listening' | 'vision';
-type RecognitionLocale = 'auto' | 'en-IN' | 'ta-IN';
+type RecognitionLocale = InteractionLanguage;
+
+export interface VoiceControls {
+  startListening: () => void;
+  stopListening: () => void;
+  toggleListening: () => void;
+}
 
 const gestureActionOptions: Array<{ action: GestureAction; label: string }> = [
   { action: 'OPEN_ANTIGRAVITY', label: 'Open Antigravity' },
@@ -38,10 +45,15 @@ interface Props {
   onGestureAction: (action: GestureAction, approved?: boolean) => string | Promise<string>;
   onHeadRotation: (rotation: HeadRotation | null) => void;
   onAgentMode: (mode: AgentMode) => void;
+  assistantState: 'idle' | 'listening' | 'thinking' | 'executing' | 'speaking' | 'success' | 'error';
+  preferredLanguage: RecognitionLocale;
+  onPreferredLanguageChange: (locale: RecognitionLocale) => void;
+  onVoiceControlsReady: (controls: VoiceControls | null) => void;
   onStatusChange: (status: {
     cameraState: CameraState;
     handTrackingState: HandTrackingState;
     voiceEnabled: boolean;
+    voiceError: string;
   }) => void;
 }
 
@@ -87,11 +99,23 @@ declare global {
   }
 }
 
-export default function VisionVoiceControls({ onVoiceCommand, onVoiceActivity, onGestureAction, onHeadRotation, onAgentMode, onStatusChange }: Props) {
+export default function VisionVoiceControls({
+  onVoiceCommand,
+  onVoiceActivity,
+  onGestureAction,
+  onHeadRotation,
+  onAgentMode,
+  assistantState,
+  preferredLanguage,
+  onPreferredLanguageChange,
+  onVoiceControlsReady,
+  onStatusChange
+}: Props) {
   const onVoiceCommandRef = useRef(onVoiceCommand);
   const onVoiceActivityRef = useRef(onVoiceActivity);
   const onGestureActionRef = useRef(onGestureAction);
   const onHeadRotationRef = useRef(onHeadRotation);
+  const onVoiceControlsReadyRef = useRef(onVoiceControlsReady);
   const toggleVoiceRef = useRef<() => void>(() => undefined);
   const startVoiceRef = useRef<() => void>(() => undefined);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -104,7 +128,7 @@ export default function VisionVoiceControls({ onVoiceCommand, onVoiceActivity, o
   const activeRef = useRef(false);
   const mountedRef = useRef(true);
   const voiceEnabledRef = useRef(false);
-  const recognitionLocaleRef = useRef<RecognitionLocale>('auto');
+  const recognitionLocaleRef = useRef<RecognitionLocale>(preferredLanguage);
   const lastVideoTimeRef = useRef(-1);
   const smoothedHeadRotationRef = useRef<HeadRotation>({ yaw: 0, pitch: 0, roll: 0 });
 
@@ -134,7 +158,6 @@ export default function VisionVoiceControls({ onVoiceCommand, onVoiceActivity, o
   const [screenshotPreview, setScreenshotPreview] = useState('');
   const [gestureConfirmationBusy, setGestureConfirmationBusy] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
-  const [recognitionLocale, setRecognitionLocale] = useState<RecognitionLocale>('auto');
   const [visionError, setVisionError] = useState('');
   const [voiceError, setVoiceError] = useState('');
   const [screenshotError, setScreenshotError] = useState('');
@@ -145,11 +168,25 @@ export default function VisionVoiceControls({ onVoiceCommand, onVoiceActivity, o
     onVoiceActivityRef.current = onVoiceActivity;
     onGestureActionRef.current = onGestureAction;
     onHeadRotationRef.current = onHeadRotation;
-  }, [onVoiceCommand, onVoiceActivity, onGestureAction, onHeadRotation]);
+    onVoiceControlsReadyRef.current = onVoiceControlsReady;
+  }, [onVoiceCommand, onVoiceActivity, onGestureAction, onHeadRotation, onVoiceControlsReady]);
 
   useEffect(() => {
-    onStatusChange({ cameraState, handTrackingState, voiceEnabled });
-  }, [cameraState, handTrackingState, voiceEnabled, onStatusChange]);
+    recognitionLocaleRef.current = preferredLanguage;
+    const recognition = recognitionRef.current;
+    if (recognition && voiceEnabledRef.current) {
+      recognition.lang = preferredLanguage === 'ta-IN'
+        ? 'ta-IN'
+        : preferredLanguage === 'auto'
+          ? navigator.language || 'en-US'
+          : 'en-IN';
+      recognition.stop();
+    }
+  }, [preferredLanguage]);
+
+  useEffect(() => {
+    onStatusChange({ cameraState, handTrackingState, voiceEnabled, voiceError });
+  }, [cameraState, handTrackingState, voiceEnabled, voiceError, onStatusChange]);
 
   const disableVision = useCallback(() => {
     activeRef.current = false;
@@ -513,9 +550,11 @@ export default function VisionVoiceControls({ onVoiceCommand, onVoiceActivity, o
     setVoiceError('');
     const recognition = new Recognition();
     const processedFinalResults = new Set<number>();
-    recognition.lang = recognitionLocaleRef.current === 'auto'
-      ? navigator.language || 'en-US'
-      : recognitionLocaleRef.current;
+    recognition.lang = recognitionLocaleRef.current === 'ta-IN'
+      ? 'ta-IN'
+      : recognitionLocaleRef.current === 'auto'
+        ? navigator.language || 'en-US'
+        : 'en-IN';
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.onspeechstart = () => onVoiceActivityRef.current();
@@ -561,9 +600,11 @@ export default function VisionVoiceControls({ onVoiceCommand, onVoiceActivity, o
         window.setTimeout(() => {
           if (voiceEnabledRef.current && recognitionRef.current === recognition) {
             try {
-              recognition.lang = recognitionLocaleRef.current === 'auto'
-                ? navigator.language || 'en-US'
-                : recognitionLocaleRef.current;
+              recognition.lang = recognitionLocaleRef.current === 'ta-IN'
+                ? 'ta-IN'
+                : recognitionLocaleRef.current === 'auto'
+                  ? navigator.language || 'en-US'
+                  : 'en-IN';
               recognition.start();
             } catch {
               setVoiceError('Speech recognition could not resume. Disable and enable Voice to retry.');
@@ -588,13 +629,7 @@ export default function VisionVoiceControls({ onVoiceCommand, onVoiceActivity, o
   }, [onAgentMode]);
 
   const changeRecognitionLocale = (locale: RecognitionLocale) => {
-    recognitionLocaleRef.current = locale;
-    setRecognitionLocale(locale);
-    const recognition = recognitionRef.current;
-    if (recognition && voiceEnabledRef.current) {
-      recognition.lang = locale === 'auto' ? navigator.language || 'en-US' : locale;
-      recognition.stop();
-    }
+    onPreferredLanguageChange(locale);
   };
 
   const captureScreenshot = async () => {
@@ -666,6 +701,18 @@ export default function VisionVoiceControls({ onVoiceCommand, onVoiceActivity, o
   }, [disableVoice, enableVoice]);
 
   useEffect(() => {
+    onVoiceControlsReadyRef.current({
+      startListening: enableVoice,
+      stopListening: disableVoice,
+      toggleListening: () => {
+        if (voiceEnabledRef.current) disableVoice();
+        else enableVoice();
+      }
+    });
+    return () => onVoiceControlsReadyRef.current(null);
+  }, [disableVoice, enableVoice]);
+
+  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -693,6 +740,9 @@ export default function VisionVoiceControls({ onVoiceCommand, onVoiceActivity, o
         <div className="vision-voice-status">
             <span className={`vision-status-dot ${visionEnabled ? 'active' : ''}`} />
           <span>CAMERA {cameraState}</span>
+          <span className={`voice-assistant-state state-${assistantState}`} aria-live="polite">
+            ASSISTANT {assistantState.toUpperCase()}
+          </span>
           {cameraState === 'CONNECTED' && (
             <>
               <span className="vision-camera-state">HAND TRACKING {handTrackingState}</span>
@@ -720,12 +770,13 @@ export default function VisionVoiceControls({ onVoiceCommand, onVoiceActivity, o
             <span>VOICE LANGUAGE</span>
             <select
               aria-label="Voice recognition language"
-              value={recognitionLocale}
+              value={preferredLanguage}
               onChange={event => changeRecognitionLocale(event.target.value as RecognitionLocale)}
             >
               <option value="auto">Automatic</option>
               <option value="en-IN">English (India)</option>
               <option value="ta-IN">Tamil (India)</option>
+              <option value="tanglish">Tanglish (English transcription)</option>
             </select>
           </label>
         </div>
@@ -838,7 +889,7 @@ export default function VisionVoiceControls({ onVoiceCommand, onVoiceActivity, o
           {cameraDiagnostics?.error && <div>DIAGNOSTIC ERROR: {cameraDiagnostics.error}</div>}
         </details>
       )}
-      {voiceEnabled && <p className="voice-privacy-note">VOICE ACTIVE · The browser speech service may process audio; CLIRO receives recognized text only.</p>}
+      {voiceEnabled && <p className="voice-privacy-note">MICROPHONE ACTIVE · The browser speech service may process audio; CLIRO receives recognized text only. Disable Voice to stop listening.</p>}
       {lastVoiceInput && <p className="vision-voice-last-input">VOICE INPUT · “{lastVoiceInput}”</p>}
       {screenshotError && !pendingScreenshot && <p className="vision-voice-error" role="alert">{screenshotError}</p>}
       {visionError && <p className="vision-voice-error" role="alert">{visionError}</p>}
